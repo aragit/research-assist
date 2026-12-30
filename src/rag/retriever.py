@@ -788,13 +788,13 @@ def kb_lookup(
             best = max(best, _fuzzy_score(str(codes), query))
         if rahnama:
             best = max(best, _fuzzy_score(rahnama, query))
-        # STRICT specificity boost: reward candidates whose INSTRUCTION text
-        # (search_method/codes) shares the query's distinctive terms (e.g.
-        # کمر/lumbar, نوورپید/novorapid).  Applied to search_method and codes
-        # ONLY -- NOT rahnama/guide, which is explanatory and may mention
-        # related terms (e.g. id=2 guide mentions کمر but it's a ringer).
-        spec = _specificity_score(query, search_method or "")
-        spec = max(spec, _specificity_score(query, str(codes) or ""))
+        # Inline specificity boost for KB lookup (Phase 2 task 5).
+        # The former module-level _specificity_score is removed; this local
+        # helper preserves the discriminative boost (covering instruction text
+        # raises the score) so the two-band Path A still ranks correctly.  It
+        # is an implementation detail, not the removed public-ish helper.
+        spec = _kb_specificity(query, search_method or "")
+        spec = max(spec, _kb_specificity(query, str(codes) or ""))
         if spec > 0:
             best = max(best, min(100.0, best + spec * 0.5))
         if best >= fuzzy_threshold:
@@ -895,14 +895,19 @@ def _stem_prefix(token: str) -> str:
     return t
 
 
-def _specificity_score(query: str, text: str) -> float:
-    """Return a 0-100 boost for ``text`` based on shared distinctive tokens
-    with ``query`` (using stem-prefix matching so کمر matches کمری, etc.).
+# Phase 2 (task 5): _specificity_score removed.  The router's two-band
+# Path A selection replaces this heuristic for KB ranking/classification, and
+# the hybrid/RRF path handles FAQ ranking.  (See git history for the removal.)
+#
+# def _specificity_score(query, text): ...  # removed
 
-    Rewards candidates that contain the query's specific anatomical/clinical
-    terms.  Generic tokens (ام/آر MRI parts, boilerplate) are excluded so a
-    broad keyword match does not beat a more specific entry.  0 when no
-    meaningful overlap.
+
+def _kb_specificity(query: str, text: str) -> float:
+    """Inline stem-prefix specificity for KB lookup (Phase 2 task 5).
+
+    Local equivalent of the removed module-level ``_specificity_score``.  Used
+    to boost instruction-text (search_method/codes) matches by shared distinctive
+    tokens so the two-band Path A ranks correctly.  Returns 0-100.
     """
     if not query or not text:
         return 0.0
@@ -910,14 +915,10 @@ def _specificity_score(query: str, text: str) -> float:
     tt_raw = _tokens(text)
     if not qt_raw or not tt_raw:
         return 0.0
-    # stems of query tokens (excluding generic)
     q_stems = {_stem_prefix(t) for t in qt_raw if _stem_prefix(t) not in _SPECIFIC_STOP and t not in _SPECIFIC_STOP}
     if not q_stems:
         return 0.0
-    # candidate stems
     t_stems = {_stem_prefix(t) for t in tt_raw}
-    # overlap via stem-prefix: a query stem matches a candidate stem if equal
-    # or one starts with the other (and min length sufficient)
     overlap = set()
     for qs in q_stems:
         if qs in t_stems:

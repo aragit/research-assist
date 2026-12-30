@@ -471,6 +471,41 @@ def _extract_item_topic(src: Any) -> Optional[str]:
     return None
 
 
+def _coverage_specificity(query: str, text: str) -> float:
+    """0-100 stem-prefix specificity boost for ``text`` vs ``query``.
+
+    Local equivalent of the removed ``_specificity_score`` (Phase 2 task 5):
+    used by KB/FAQ coverage so removing the retriever helper did not break
+    coverage.  Rewards candidates sharing the query's distinctive tokens via
+    stem-prefix matching (کمر matches کمری); 0 when no meaningful overlap.
+    """
+    from src.rag.retriever import _SPECIFIC_STOP, _stem_prefix, _tokens
+
+    if not query or not text:
+        return 0.0
+    qt_raw = _tokens(query)
+    tt_raw = _tokens(text)
+    if not qt_raw or not tt_raw:
+        return 0.0
+    q_stems = {_stem_prefix(t) for t in qt_raw if _stem_prefix(t) not in _SPECIFIC_STOP and t not in _SPECIFIC_STOP}
+    if not q_stems:
+        return 0.0
+    t_stems = {_stem_prefix(t) for t in tt_raw}
+    overlap = set()
+    for qs in q_stems:
+        if qs in t_stems:
+            overlap.add(qs)
+        else:
+            for ts in t_stems:
+                if len(qs) >= 3 and len(ts) >= 3 and (qs.startswith(ts) or ts.startswith(qs)):
+                    overlap.add(qs)
+                    break
+    if not overlap:
+        return 0.0
+    coverage = len(overlap) / len(q_stems)
+    return round(min(100.0, coverage * 100.0 * min(1.0, len(overlap) / 1.5 + 0.3)), 1)
+
+
 class QueryRouter:
     """Routes doctor queries to KB lookup, FAQ retrieval, or escalation."""
 
@@ -628,6 +663,10 @@ class QueryRouter:
 
         best_hits: List[KBHit] = []
         seen_ids = set()
+        # Phase 2 (task 1): KB lookup fetches at the normal threshold; the
+        # two-band classification (T_low/T_high) happens in _strict_best_kb
+        # via _kb_band so authoritative hits answer directly and ambiguous hits
+        # are only accepted when fully covering with no insurance mismatch.
         for idx, v in enumerate(variants):
             label = prov[idx] if idx < len(prov) else "original"
             kb_hits = kb_lookup(
@@ -803,7 +842,7 @@ class QueryRouter:
         so coincidental fuzzy matches (e.g. an eGFR lab entry for an
         app-registration query) are rejected while legitimate answers pass.
         """
-        from src.rag.retriever import _specificity_score, _tokens
+        from src.rag.retriever import _tokens
         from src.rag.followups import TERM_ALIASES
         form_to_latin: Dict[str, str] = {}
         persian_forms: List[str] = []
@@ -819,7 +858,7 @@ class QueryRouter:
         uncovered: List[str] = []
         strong_covered = False
         for t in q_tokens:
-            if _specificity_score(t, hay) > 0 or _specificity_score(hay, t) > 0:
+            if _coverage_specificity(t, hay) > 0 or _coverage_specificity(hay, t) > 0:
                 strong_covered = True
                 continue
             latin = form_to_latin.get(t.lower())
@@ -996,7 +1035,7 @@ class QueryRouter:
         candidate by a margin (or is very confident).  Otherwise None -> the
         caller escalates rather than guessing.
         """
-        from src.rag.retriever import _specificity_score, _tokens
+        from src.rag.retriever import _tokens
         from src.rag.followups import TERM_ALIASES
         form_to_latin: Dict[str, str] = {}
         persian_forms: List[str] = []
@@ -1029,7 +1068,7 @@ class QueryRouter:
                 if t in _FAQ_QUESTION_WORDS:
                     # "کجا/چرا/چقدر/چند" describe the ask, not the subject.
                     continue
-                if _specificity_score(t, hay) > 0 or _specificity_score(hay, t) > 0:
+                if _coverage_specificity(t, hay) > 0 or _coverage_specificity(hay, t) > 0:
                     continue
                 latin = form_to_latin.get(t.lower())
                 if latin and latin.lower() in hay_lower:
