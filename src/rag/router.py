@@ -236,6 +236,9 @@ class RouterResult:
     insurance_error: Optional[str] = None
     degraded_fallback: bool = False
     degraded_reason: str = ""
+    # Phase 2: Path A two-band observability (kb route) and cross-insurance mismatch.
+    kb_band: str = ""  # "authoritative" | "ambiguous" | "ambiguous_mismatch" | "alias_only" | "none"
+    cross_insurance_mismatch: bool = False
     llm_invoked: bool = False
     escalation_reason: str = ""
     pending_logged: bool = False
@@ -883,7 +886,50 @@ class QueryRouter:
             name = "dense_bm25"
         return self.thresholds.for_mode(name)
 
-    def _strict_best_kb(self, hits: List[KBHit], query: str) -> Optional[KBHit]:
+    def _kb_band(self, fuzzy_score: float) -> str:
+        """Path A two-band classification (task 1).
+
+        'authoritative' : >= T_high (bypass reranker; answer directly)
+        'ambiguous'     : >= T_low and < T_high (compare to Path B / flag
+                          cross-insurance mismatch; do not silently override)
+        'none'          : < T_low
+        """
+        if self.thresholds is None:
+            # fallback: single threshold (no two-band configured)
+            return "authoritative" if fuzzy_score >= self.kb_fuzzy_threshold else "none"
+        t_high = self.thresholds.kb_high_fuzzy
+        t_low = self.thresholds.kb_low_fuzzy
+        if fuzzy_score >= t_high:
+            return "authoritative"
+        if fuzzy_score >= t_low:
+            return "ambiguous"
+        return "none"
+
+    @staticmethod
+    def _kb_insurance_mismatch(hit: "KBHit", query_insurance: Optional[str]) -> bool:
+        """True when the hit's insurance scope does NOT cover the query's insurer
+        (and isn't a both-insurances row).  Used to surface a cross-insurance
+        mismatch warning instead of silently overriding the insurer."""
+        if not query_insurance:
+            return False
+        hit_ins = (hit.insurance_type or "").strip()
+        if not hit_ins or hit_ins == "هردو بیمه":
+            return False  # wildcard / both-insurances covers any
+        # Normalize a couple of common spellings.
+        def norm(x: str) -> str:
+            x = (x or "").lower()
+            return x.replace("تی", "ت").replace("ک", "ك")
+
+        q = norm(query_insurance)
+        h = norm(hit_ins)
+        if q in h or h in q:
+            return False
+        # specific insurer vs a different specific insurer
+        return True
+
+    def _strict_best_kb(
+        self, hits: List[KBHit], query: str, query_insurance: Optional[str] = None
+    ) -> Optional[KBHit]:
         """Return the best KB hit safe to answer under STRICT policy.
 
         Requires a confident hit from an 'original'/'expanded' variant whose
@@ -894,20 +940,51 @@ class QueryRouter:
         Otherwise None -> caller escalates (never a closest-guess).
         """
         justify_q = _followups.expand_query_aliases(query)
-        # Prefer confident original/expanded hits that cover the query's terms.
-        # Coverage is checked against the expanded query (so Persian<->Latin
-        # aliases like نوورپید->novorapid count as covered) and against the
-        # original query.
+        # Phase 2 (task 1): two-band Path A selection.
+        #   - authoritative (>=T_high): answer directly (bypass reranker).
+        #   - ambiguous (T_low..T_high): only accept if it fully covers the query
+        #     AND has no cross-insurance mismatch vs the query's insurer; never
+        #     silently override an authoritative/different-scope hit.
+        # Resets the band/mismatch observability for the route.
+        self._last_kb_band = "none"
+        self._last_kb_mismatch = False
+        # Prefer authoritative covering hits.
         for h in hits:
-            if h.variant in ("original", "expanded") and (h.fuzzy_score / 100.0) >= self.conf_threshold:
-                if self._query_covered(query, h) or self._query_covered(justify_q, h):
-                    return h
+            band = self._kb_band(h.fuzzy_score)
+            if band != "authoritative":
+                continue
+            if h.variant not in ("original", "expanded"):
+                continue
+            if (h.fuzzy_score / 100.0) >= self.conf_threshold and (
+                self._query_covered(query, h) or self._query_covered(justify_q, h)
+            ):
+                self._last_kb_band = "authoritative"
+                return h
+        # Ambiguous band: accept only if fully covering and no insurance mismatch.
+        for h in hits:
+            band = self._kb_band(h.fuzzy_score)
+            if band != "ambiguous":
+                continue
+            if h.variant not in ("original", "expanded"):
+                continue
+            if (h.fuzzy_score / 100.0) >= self.conf_threshold and (
+                self._query_covered(query, h) or self._query_covered(justify_q, h)
+            ):
+                if self._kb_insurance_mismatch(h, query_insurance):
+                    # surface mismatch, do NOT silently override -> skip this hit
+                    self._last_kb_band = "ambiguous_mismatch"
+                    self._last_kb_mismatch = True
+                    continue
+                self._last_kb_band = "ambiguous"
+                return h
         # No confident original/expanded covering hit: allow an unambiguous
         # alias_only hit when the query is fully explained by it.
         for h in hits:
             if h.variant == "alias_only" and (h.fuzzy_score / 100.0) >= self.conf_threshold:
                 if self._alias_only_justified(justify_q, h):
+                    self._last_kb_band = "alias_only"
                     return h
+        self._last_kb_band = "none"
         return None
 
     def _strict_best_faq(self, hits: List[FAQHit], query: str) -> Optional[FAQHit]:
@@ -1166,10 +1243,12 @@ class QueryRouter:
         # STRICT POLICY: answer only from a confident original/expanded hit.
         # A hit that exists ONLY via the broad alias_only variant (with no
         # confident original/expanded match) must NOT be answered - escalate.
-        strict_kb = self._strict_best_kb(kb_hits, query)
+        strict_kb = self._strict_best_kb(kb_hits, query, insurance_type)
         if strict_kb is not None:
             best = strict_kb
             result.route = "kb"
+            result.kb_band = getattr(self, "_last_kb_band", "none")
+            result.cross_insurance_mismatch = bool(getattr(self, "_last_kb_mismatch", False))
             result.answer_text = best.search_method or ""
             if best.codes:
                 result.answer_text = (result.answer_text + "\n" if result.answer_text else "") + f"[codes] {best.codes}"
