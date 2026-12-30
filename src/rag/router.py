@@ -481,6 +481,7 @@ class QueryRouter:
         faq_margin: float = DEFAULT_FAQ_MARGIN,
         faq_high_conf: float = DEFAULT_FAQ_HIGH_CONF,
         faq_margin_accept: float = DEFAULT_FAQ_MARGIN_ACCEPT,
+        thresholds: Optional[Any] = None,
         llm_client: Any = None,
         llm_config: Any = None,
         log_pending: bool = True,
@@ -495,6 +496,19 @@ class QueryRouter:
         self.faq_margin_accept = faq_margin_accept
         self.log_pending = log_pending
         self.allow_llm_by_default = allow_llm_by_default
+        # Phase 2: YAML thresholds with per-retrieval_mode slots.  When provided
+        # (or loadable), they override the constructor defaults for the matching
+        # mode; the constructor params remain as explicit overrides.
+        if thresholds is None:
+            try:
+                from config.thresholds import load_thresholds
+
+                thresholds = load_thresholds()
+            except Exception:
+                thresholds = None
+        self.thresholds = thresholds
+        # Phase 2: glossary_terms EN<->FA synonyms (lazy-loaded).
+        self._glossary_synonyms: Optional[List[Tuple[str, str]]] = None
 
         # LLM: optionally inject a client/config.  By default we use the
         # OpenAI-compatible client from src.llm.client backed by
@@ -658,12 +672,28 @@ class QueryRouter:
                 deduped.append(h)
         return deduped[: self.faq_top_k]
 
+    def _get_glossary_synonyms(self) -> List[Tuple[str, str]]:
+        if self._glossary_synonyms is None:
+            try:
+                from src.rag.followups import load_glossary_synonyms
+
+                self._glossary_synonyms = load_glossary_synonyms(self.db_path)
+            except Exception:
+                self._glossary_synonyms = []
+        return self._glossary_synonyms
+
     def _faq_route(self, query: str) -> List[FAQHit]:
         retriever = self._get_faq_retriever()
         if retriever is None:
             return []
         # Try variants with provenance; prefer original/expanded for answering.
-        variants = _followups.query_variants(query)
+        try:
+            variants = _followups.query_variants(
+                query, self._get_glossary_synonyms()
+            )
+        except TypeError:
+            # Older followups without glossary support.
+            variants = _followups.query_variants(query)
         prov = ["original"]
         if len(variants) > 1:
             prov.append("expanded")
@@ -786,6 +816,25 @@ class QueryRouter:
         """
         return self._query_covered(query, hit)
 
+    def _faq_mode_thresholds(self, hit: Optional[FAQHit]):
+        """Resolve YAML thresholds for the retrieval mode of ``hit``.
+
+        Mode is chosen from the hit's method: 'bm25-only' -> bm25_only
+        (degraded), anything with embeddings/rerank -> hybrid_reranked if a
+        reranker was used else dense_bm25.  Falls back to the constructor
+        defaults when no YAML thresholds are loaded.
+        """
+        if self.thresholds is None:
+            return None
+        method = (getattr(hit, "method", "") or "") if hit is not None else ""
+        if "bm25-only" in method or getattr(hit, "degraded", False):
+            name = "bm25_only"
+        elif "rerank" in method or "rrf" in method:
+            name = "hybrid_reranked"
+        else:
+            name = "dense_bm25"
+        return self.thresholds.for_mode(name)
+
     def _strict_best_kb(self, hits: List[KBHit], query: str) -> Optional[KBHit]:
         """Return the best KB hit safe to answer under STRICT policy.
 
@@ -907,35 +956,42 @@ class QueryRouter:
                 # threshold - the boost is a ranking signal, not a policy change.
                 tracking.sort(key=lambda h: h.score, reverse=True)
                 ttop = tracking[0]
-                if ttop.score >= self.conf_threshold:
+                thr_t = self._faq_mode_thresholds(ttop) or self
+                if ttop.score >= thr_t.conf_threshold:
                     return ttop
             covering.sort(key=lambda h: h.score, reverse=True)
             top = covering[0]
-            if top.score < self.conf_threshold:
+            thr = self._faq_mode_thresholds(top) or self
+            thr_conf = thr.conf_threshold
+            thr_margin = thr.faq_margin
+            thr_high = thr.faq_high_conf
+            thr_accept = thr.faq_margin_accept
+            if top.score < thr_conf:
                 return None
             second = None
             for h in covering[1:]:
                 if h.intent_id != top.intent_id:
                     second = h
                     break
-            margin_ok = (second is None) or (top.score - second.score >= self.faq_margin)
-            high_conf_ok = top.score >= self.faq_high_conf
-            if margin_ok or high_conf_ok or top.score >= self.faq_margin_accept:
+            margin_ok = (second is None) or (top.score - second.score >= thr_margin)
+            high_conf_ok = top.score >= thr_high
+            if margin_ok or high_conf_ok or top.score >= thr_accept:
                 return top
             return None
         # No covering hit: fall back to margin-based acceptance (may still be
         # ambiguous -> escalate).
         strong.sort(key=lambda h: h.score, reverse=True)
         top = strong[0]
-        if top.score < self.conf_threshold:
+        thr = self._faq_mode_thresholds(top) or self
+        if top.score < thr.conf_threshold:
             return None
         second = None
         for h in strong[1:]:
             if h.intent_id != top.intent_id:
                 second = h
                 break
-        margin_ok = (second is None) or (top.score - second.score >= self.faq_margin)
-        high_conf_ok = top.score >= self.faq_high_conf
+        margin_ok = (second is None) or (top.score - second.score >= thr.faq_margin)
+        high_conf_ok = top.score >= thr.faq_high_conf
         if margin_ok or high_conf_ok:
             return top
         return None

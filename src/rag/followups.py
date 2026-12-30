@@ -25,9 +25,10 @@ consumed by the router.  No codes/search strings are invented.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # Canonical insurance values -> tokens that indicate a switch to them.
@@ -219,14 +220,89 @@ TERM_ALIASES = {
 }
 
 
-def expand_query_aliases(query: str) -> str:
-    """Expand query terms with bilingual aliases.
+def _parse_glossary_term(term: str) -> Optional[Tuple[str, str]]:
+    """Parse a glossary term of the form "EN ... یعنی FA" / "EN یا X یعنی FA"
+    into an (english, persian) synonym pair.  Returns None if not parseable.
+
+    Handles the observed formats: "ointment یعنی پماد",
+    "Ointment یا oint یعنی پماد", "لومبوساکرال یعنی کمر...".
+    """
+    if not term:
+        return None
+    t = str(term)
+    # Split on the Persian "meaning" marker.
+    m = re.split(r"\s+yعنی\s+|\s+یعنی\s+", t, maxsplit=1)
+    if len(m) != 2:
+        return None
+    head, tail = m[0].strip(), m[1].strip()
+    if not head or not tail:
+        return None
+    # Take the first English token(s) from head and first Persian token from tail.
+    # "EN یا X یعنی FA": head may contain "EN یا X"; keep the Latin lead.
+    en_match = re.search(r"[A-Za-z][A-Za-z0-9\-/\.]*", head)
+    if not en_match:
+        return None
+    en = en_match.group(0)
+    # Persian lead from tail (strip trailing parenthetical / extra)
+    fa_match = re.search(r"[\u0600-\u06FF]+", tail)
+    if not fa_match:
+        return None
+    fa = fa_match.group(0)
+    if en.lower() == fa.lower():
+        return None
+    return (en.lower(), fa)
+
+
+def load_glossary_synonyms(db_path: Optional[str]) -> List[Tuple[str, str]]:
+    """Load (english, persian) synonym pairs from the glossary_terms table.
+
+    Returns an empty list if the DB/path is unavailable or the table is empty.
+    Terms are parsed with :func:`_parse_glossary_term` (EN<->FA "یعنی" pairs).
+    """
+    if not db_path or not os.path.exists(db_path):
+        return []
+    pairs: List[Tuple[str, str]] = []
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(db_path)
+        try:
+            cur = conn.execute("SELECT term FROM glossary_terms")
+            for (term,) in cur.fetchall():
+                parsed = _parse_glossary_term(term)
+                if parsed:
+                    pairs.append(parsed)
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    # de-dup preserve order
+    seen = set()
+    out = []
+    for en, fa in pairs:
+        key = (en, fa)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def expand_query_aliases(
+    query: str,
+    glossary_synonyms: Optional[List[Tuple[str, str]]] = None,
+    max_terms: int = 8,
+) -> str:
+    """Expand query terms with bilingual aliases (hardcoded + glossary).
 
     Handles both directions:
       * Persian/transliterated term in query -> append the Latin KB keyword
         (e.g. "انسولین نوورپید" -> + "novorapid").
       * Latin term in query -> append the Persian KB forms (e.g. "sonography"
-        -> + "سونوگرافی سونو سونگرافی") so it matches Persian KB text.
+        -> + "سونوگرافی ...").
+
+    When ``glossary_synonyms`` is provided (loaded from the glossary_terms
+    table), EN<->FA glossary pairs are also applied in both directions so
+    glossary synonyms drive expansion (Phase 2 task 4).
 
     Returns the original query if no alias matches.  Only surfaces/renames
     existing KB terms; no codes or search strings are invented.
@@ -247,6 +323,13 @@ def expand_query_aliases(query: str) -> str:
             for form in persian_forms:
                 if form.lower() not in persian_expansions:
                     persian_expansions.append(form)
+    # Glossary EN<->FA synonyms (both directions)
+    if glossary_synonyms:
+        for en, fa in glossary_synonyms[:max_terms]:
+            if en in low and fa not in persian_expansions:
+                persian_expansions.append(fa)
+            if fa in low and en not in latin_expansions:
+                latin_expansions.append(en)
     extras = latin_expansions + persian_expansions
     if not extras:
         return query
@@ -254,23 +337,32 @@ def expand_query_aliases(query: str) -> str:
     return query + " " + " ".join(extras)
 
 
-def query_variants(query: str) -> List[str]:
+def query_variants(
+    query: str,
+    glossary_synonyms: Optional[List[Tuple[str, str]]] = None,
+    max_terms: int = 8,
+) -> List[str]:
     """Return a list of query variants to try: original, alias-expanded, and
     alias-only (Latin keywords).  The router tries these in order and uses the
     best retrieval result, so a long Persian phrasing with a matched Latin drug
-    keyword still resolves.
+    keyword still resolves.  When ``glossary_synonyms`` (from glossary_terms) is
+    provided, EN<->FA glossary synonyms also drive expansion.
     """
-    expanded = expand_query_aliases(query)
+    expanded = expand_query_aliases(query, glossary_synonyms, max_terms=max_terms)
     variants: List[str] = [query]
     if expanded != query:
         variants.append(expanded)
-        # Alias-only variant: just the Latin keywords.
+        # Alias-only variant: just the Latin keywords (hardcoded + glossary EN).
         low = query.lower()
         aliases = []
         for latin, persian_forms in TERM_ALIASES.items():
             if any(f.lower() in low for f in persian_forms):
                 if latin not in aliases:
                     aliases.append(latin)
+        if glossary_synonyms:
+            for en, fa in glossary_synonyms[:max_terms]:
+                if en in low and en not in aliases:
+                    aliases.append(en)
         if aliases:
             variants.append(" ".join(aliases))
     # de-dup while preserving order
