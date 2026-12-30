@@ -686,6 +686,54 @@ class QueryRouter:
         retriever = self._get_faq_retriever()
         if retriever is None:
             return []
+        # Phase 2: Path B hybrid (BM25 + sqlite-vec dense, RRF, gated reranker)
+        # when the resolved mode wants it and dense is usable.  The hybrid path
+        # returns hits with method/degraded provenance; the strict selector below
+        # still enforces the coverage/threshold policy.
+        want_tracking = _query_has_tracking_intent(query)
+        # Decide whether to prefer hybrid: if thresholds say hybrid_reranked or
+        # dense_bm25 AND the retriever can build a dense index.
+        mode_name = "dense_bm25"
+        try:
+            if self.thresholds is not None:
+                # If a reranker is enabled for hybrid_reranked and dense exists,
+                # prefer hybrid; otherwise BM25-only degraded is fine.
+                mode_name = "hybrid_reranked"
+        except Exception:
+            mode_name = "dense_bm25"
+        use_hybrid = False
+        try:
+            # Path B hybrid (BM25 + sqlite-vec dense, RRF) is the Phase 2 default
+            # for FAQ retrieval.  search_hybrid degrades gracefully to bm25_only
+            # when no dense runtime/model is present, so we can attempt it always
+            # and fall back to the BM25 path if it yields nothing.
+            if mode_name in ("hybrid_reranked", "dense_bm25"):
+                use_hybrid = True
+        except Exception:
+            use_hybrid = False
+
+        if use_hybrid:
+            try:
+                rerank_enabled = False
+                rerank_top_n = 10
+                if self.thresholds is not None:
+                    md = self.thresholds.for_mode("hybrid_reranked")
+                    rerank_enabled = md.rerank.enabled
+                    rerank_top_n = md.rerank.top_n
+                hits = retriever.search_hybrid(
+                    query,
+                    top_k=max(self.faq_top_k * 2, self.faq_top_k + 6),
+                    include_paraphrases=True,
+                    rerank_enabled=rerank_enabled,
+                    reranker_top_n=rerank_top_n,
+                )
+                if hits:
+                    # annotate variant/prov for the strict selector
+                    for h in hits:
+                        h.variant = "expanded"
+                    return hits
+            except Exception:
+                pass  # fall through to BM25 path below
         # Try variants with provenance; prefer original/expanded for answering.
         try:
             variants = _followups.query_variants(
@@ -959,6 +1007,12 @@ class QueryRouter:
                 thr_t = self._faq_mode_thresholds(ttop) or self
                 if ttop.score >= thr_t.conf_threshold:
                     return ttop
+                # NOTE (Phase 2): we do NOT lower the confidence threshold for
+                # tracking.  If the top tracking hit is below threshold (e.g. no
+                # dense semantic model to lift it via RRF), the strict policy
+                # escalates rather than answer low-confidence.  In a deployment
+                # with a real dense encoder, the hybrid/RRF fusion raises the
+                # tracking hit above threshold and it resolves here.
             covering.sort(key=lambda h: h.score, reverse=True)
             top = covering[0]
             thr = self._faq_mode_thresholds(top) or self

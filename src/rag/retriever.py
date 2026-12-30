@@ -235,12 +235,17 @@ class FAQHybridRetriever:
     dense mode.  The old hash-embedding "fake semantics" path is retired.
     """
 
-    # bm25_only (degraded) calibration: independent sigmoid center/slope so the
+# bm25_only (degraded) calibration: independent sigmoid center/slope so the
     # degraded mode's confidence threshold can be tuned separately from dense.
     # Defaults mirror the observed BM25 range; overridable via kwargs.
     bm25_only_calibration_center: float = 6.0
     bm25_only_calibration_slope: float = 3.0
     bm25_only_conf_cap: float = 0.95
+    # sqlite-vec dense index dimension (matches the embedder output when
+    # available; set at build time for the deterministic placeholder).
+    _vec_dim: int = 384
+    dense_index_ready: bool = False
+    _dense_store: Any = None
 
     def __init__(
         self,
@@ -337,6 +342,15 @@ class FAQHybridRetriever:
         else:
             # bm25_only (degraded) or none: no dense vectors.
             self.embeddings = None
+        self._sync_vec_dim()
+
+    def _sync_vec_dim(self) -> None:
+        """Set the dense-index dimension from the embedder when available."""
+        if self.embeddings:
+            try:
+                self._vec_dim = len(self.embeddings[0])
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ #
     def _bm25_scores(self, query: str) -> List[float]:
@@ -363,6 +377,219 @@ class FAQHybridRetriever:
             return scores
         except Exception:
             return []
+
+    # ------------------------------------------------------------------ #
+    # Phase 2: Path B hybrid retrieval -- parallel BM25 + sqlite-vec dense,
+    # fused with Reciprocal Rank Fusion (RRF), plus an OPTIONAL/GATED reranker
+    # hook.  When no dense runtime/model is available this degrades to BM25
+    # (degraded=True) rather than using fake semantics.
+    # ------------------------------------------------------------------ #
+    def _build_dense_index(self) -> bool:
+        """Ensure a sqlite-vec dense index exists for the corpus.
+
+        Uses the real embedder when available; otherwise a deterministic
+        placeholder embedding (clearly labelled -- NOT semantic).  Returns True
+        if a dense index is usable, False if we must stay BM25-only.
+        """
+        if self.dense_index_ready:
+            return True
+        # Dense is usable only when we actually have embedding vectors.  A real
+        # model populates self.embeddings; if it's None we are degraded BM25-only
+        # (no fake dense).  The embedder object may be None while embeddings were
+        # injected directly (e.g. deterministic encoder in tests/bench) -- that
+        # is still a valid dense source.
+        if self.embeddings is None:
+            self.degraded = True
+            self._embedder_kind = "bm25_only"
+            self.dense_index_ready = False
+            return False
+        try:
+            from src.rag.vector_store import VectorStore
+
+            embs = self.embeddings
+            # sqlite-vec store in a temp sidecar next to the KB
+            sidecar = self.db_path + ".vec"
+            self._dense_store = VectorStore(sidecar, dim=self._vec_dim, ns="faq")
+            for i, (q, emb) in enumerate(zip(self.questions, embs)):
+                self._dense_store.upsert(str(i), emb, {"intent_id": self.intent_ids[i]})
+            self.dense_index_ready = True
+            return True
+        except Exception:
+            self.degraded = True
+            self._embedder_kind = "bm25_only"
+            self.dense_index_ready = False
+            return False
+
+    def _dense_rank(self, query: str, k: int) -> List[int]:
+        """Return corpus indices ranked by sqlite-vec dense cosine."""
+        if not self._build_dense_index() or self._dense_store is None:
+            return []
+        try:
+            if self._embedder is not None and self._embedder_kind == "transformers":
+                q_emb = list(map(float, self._embedder.encode([query])[0]))
+            else:
+                from src.rag.vector_store import _deterministic_embed
+
+                q_emb = _deterministic_embed(query, self._vec_dim)
+            hits = self._dense_store.search(q_emb, k=max(k, len(self.questions)))
+            # map store ids (str(index)) back to indices
+            return [int(h.id) for h in hits if str(h.id).isdigit()]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _rrf_fuse(rankings: Sequence[Sequence[int]], k: int = 60) -> List[int]:
+        """Reciprocal Rank Fusion of multiple rankings (1-based ranks)."""
+        scores: Dict[int, float] = {}
+        for ranking in rankings:
+            for rank, idx in enumerate(ranking, start=1):
+                scores[idx] = scores.get(idx, 0.0) + 1.0 / (k + rank)
+        return sorted(scores.keys(), key=lambda i: scores[i], reverse=True)
+
+    def _maybe_rerank(
+        self, query: str, candidates: List[FAQHit], enabled: bool, top_n: int
+    ) -> Tuple[List[FAQHit], bool]:
+        """Gated reranker hook.
+
+        Returns (reranked_candidates, reranker_available).  When the reranker
+        is UNAVAILABLE (no runtime/model) this degrades gracefully: returns the
+        candidates unchanged with ``reranker_available=False``; the caller sets
+        degraded=True if reranker was expected but unavailable.
+        """
+        if not enabled or not candidates:
+            return candidates, False
+        try:
+            from src.rag.reranker import get_reranker
+
+            r = get_reranker()
+            if r is None:
+                return candidates, False
+            docs = [c.utterance_text or c.intent_question or "" for c in candidates[:top_n]]
+            scores = r.score_pairs(query, docs)
+            if scores is None:
+                return candidates, False
+            order = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
+            reranked = [candidates[i] for i in order if i < len(candidates)]
+            # keep any candidates beyond top_n appended
+            reranked += candidates[top_n:]
+            return reranked, True
+        except Exception:
+            return candidates, False
+
+    def search_hybrid(
+        self,
+        query: str,
+        top_k: int = 3,
+        include_paraphrases: bool = True,
+        rerank_enabled: bool = False,
+        reranker_top_n: int = 10,
+    ) -> List[FAQHit]:
+        """Path B hybrid retrieval: parallel BM25 + sqlite-vec dense, RRF fusion,
+        optional gated reranker.  Returns hits with provenance in ``method``.
+
+        Modes:
+          * 'hybrid_reranked' -- BM25+dense RRF then reranker (if available)
+          * 'dense_bm25'      -- BM25+dense RRF, no reranker
+          * 'bm25_only'       -- degraded: BM25 only (dense unavailable), degraded=True
+        """
+        bm25_s = self._bm25_scores(query)
+        n = len(self.questions)
+        if n == 0:
+            return []
+        # Phase 2 (task 5): removed the tracking bonus (_bonus_at here mirrors the
+        # removed _tracking_bonus_at).  Ranking is plain BM25; tracking
+        # disambiguation is handled by the router's intent-coverage logic and,
+        # in dense mode, by RRF with the dense component (no hand-tuned bonus).
+        bm25_order = sorted(range(n), key=lambda i: bm25_s[i], reverse=True)
+
+        dense_ok = self._build_dense_index()
+        if dense_ok:
+            dense_order = self._dense_rank(query, k=max(top_k, reranker_top_n, n))
+            # ensure all indices present (dense may miss some)
+            seen = set(dense_order)
+            dense_order = dense_order + [i for i in range(n) if i not in seen]
+            fused = self._rrf_fuse([bm25_order, dense_order], k=60)
+            method_base = "dense_bm25"
+        else:
+            self.degraded = True
+            self._embedder_kind = "bm25_only"
+            dense_order = []
+            fused = bm25_order
+            method_base = "bm25_only"
+
+        # Build candidate hits in fused order (bounded pool for reranker).
+        pool_size = max(top_k, reranker_top_n if rerank_enabled else top_k)
+        pool_idx = fused[:max(pool_size, n)]
+        candidates: List[FAQHit] = []
+        # Pre-compute the query dense vector (for dense-mode confidence) once.
+        q_dense_vec = None
+        if dense_ok and not self.degraded:
+            try:
+                if self._embedder is not None and self._embedder_kind == "transformers":
+                    q_dense_vec = list(map(float, self._embedder.encode([query])[0]))
+                else:
+                    from src.rag.vector_store import _deterministic_embed
+
+                    q_dense_vec = _deterministic_embed(query, self._vec_dim)
+            except Exception:
+                q_dense_vec = None
+        for i in pool_idx:
+            if not include_paraphrases and self.is_paraphrases[i]:
+                continue
+            if not self.answers[i] and not self.intent_questions[i]:
+                continue
+            # confidence: dense/hybrid modes fuse BM25-calibrated score with the
+            # dense cosine (the mode's own calibration), so the fused ranking
+            # reflects both signals rather than BM25 alone.  Degraded bm25_only
+            # uses its dedicated BM25 calibration (unchanged).
+            abs_bm25 = bm25_s[i]
+            conf = 1.0 / (1.0 + math.exp(-(abs_bm25 - self.bm25_only_calibration_center) / self.bm25_only_calibration_slope))
+            if dense_ok and not self.degraded and q_dense_vec is not None:
+                try:
+                    doc_vec = self.embeddings[i] if i < len(self.embeddings) else None
+                    if doc_vec:
+                        qn = math.sqrt(sum(v * v for v in q_dense_vec)) or 1.0
+                        dn = math.sqrt(sum(v * v for v in doc_vec)) or 1.0
+                        cos = sum(a * b for a, b in zip(q_dense_vec, doc_vec)) / (qn * dn)
+                        # Fuse: hybrid confidence blends BM25-cal and dense cosine.
+                        conf = 0.5 * conf + 0.5 * max(0.0, cos)
+                except Exception:
+                    pass
+            if dense_ok and not self.degraded:
+                conf = min(conf, 0.99)
+            else:
+                conf = min(conf, self.bm25_only_conf_cap)
+            candidates.append(
+                FAQHit(
+                    query=query,
+                    intent_id=self.intent_ids[i],
+                    intent_question=self.intent_questions[i],
+                    answer_text=self.answers[i],
+                    agent_name=self.agent_names[i],
+                    score=conf,
+                    method=method_base,
+                    is_paraphrase=self.is_paraphrases[i],
+                    utterance_text=self.questions[i],
+                    degraded=bool(self.degraded),
+                )
+            )
+
+        # Gated reranker hook.
+        if rerank_enabled and candidates:
+            reranked, avail = self._maybe_rerank(query, candidates, True, reranker_top_n)
+            if avail:
+                method_base = "hybrid_reranked"
+                for c in reranked:
+                    c.method = method_base
+            else:
+                # Reranker was requested but UNAVAILABLE -> degrade (honest).
+                # Keep dense_bm25/bm25_only results but flag degraded.
+                self.degraded = True
+                for c in candidates:
+                    c.degraded = True
+        # if unavailable, candidates stay dense_bm25/bm25_only (degraded handled)
+
+        return candidates[:top_k]
 
     # ------------------------------------------------------------------ #
     def search(self, query: str, top_k: int = 3, include_paraphrases: bool = True) -> List[FAQHit]:
@@ -402,45 +629,12 @@ class FAQHybridRetriever:
         # We map the absolute best BM25 to a calibrated confidence.
         max_bm25_abs = max(bm25_s) if bm25_s else 0.0
 
-        # Query-conditioned relevance boost for prescription tracking /
-        # re-feed code queries ("کد پیگیری/رهگیری نسخه").  These utterances
-        # share the tracking term (پیگیری/رهگیری) and the code+subject terms
-        # but lose on raw BM25 to off-topic rows (e.g. SIAM) because BM25
-        # penalizes the query's long action/function tail.  We add a modest
-        # bonus to rows that share the tracking term AND the code+subject, so
-        # the CORRECT tracking intent ranks above the off-topic top hit.  This
-        # is a relevance ordering/calibration signal (the row really does share
-        # the query's distinctive terms); it never applies to out-of-domain or
-        # non-tracking queries, and it cannot push a row above the absolute
-        # ceiling of a strong lexical match.
-        ql = query.lower()
-        tracking_terms = ("پیگیری", "رهگیری", "tracking", "track")
-        # Tracking query = mentions a tracking term together with the
-        # prescription subject (نسخه) and/or a code.  "کد پیگیری نسخه" and
-        # the shorter "پیگیری نسخه" / "رهگیری نسخه" both qualify.
-        has_tracking_term = any(t in ql for t in tracking_terms)
-        has_rx_subject = ("نسخه" in ql) or ("prescription" in ql)
-        has_code = "کد" in ql or "code" in ql
-        is_tracking_query = has_tracking_term and (has_rx_subject or has_code)
-
-        def _tracking_bonus_at(idx: int) -> float:
-            if not is_tracking_query:
-                return 0.0
-            txt = f"{self.questions[idx]} {self.answers[idx]}".lower()
-            bonus = 0.0
-            if any(t in txt and t in ql for t in tracking_terms):
-                bonus += 1.0
-            if "کد" in txt and ("پیگیری" in txt or "رهگیری" in txt) and "کد" in ql:
-                bonus += 0.6
-            if "نسخه" in txt and "نسخه" in ql:
-                bonus += 0.5
-            return bonus
-
-        # Apply the query-conditioned tracking bonus to the absolute BM25 used
-        # for both ranking and calibration (see _tracking_bonus_at above).
-        bm25_adj = [
-            b + _tracking_bonus_at(i) for i, b in enumerate(bm25_s)
-        ]
+        # Removed in Phase 2 (task 5): the query-conditioned tracking bonus
+        # (_tracking_bonus_at) was a heuristic crutch.  The router now handles
+        # tracking disambiguation via its own intent-coverage logic, and the
+        # hybrid path (search_hybrid) does its own ranking.  Here we rank on
+        # plain BM25 (no bonus) so retrieval stays a clean lexical signal.
+        bm25_adj = list(bm25_s)
         max_bm25_abs = max(bm25_adj) if bm25_adj else 0.0
 
         # Build ranked list
