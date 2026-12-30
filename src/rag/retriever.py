@@ -164,15 +164,37 @@ class _HashEmbedding:
         return [v / norm for v in vec]
 
 
-def _load_embedding_model(model_name: str):
-    """Try to load sentence-transformers model; fall back to hash embedding."""
+def _resolve_embedding_mode(model_name: str) -> Tuple[Optional[object], str, bool]:
+    """Resolve the embedding backend mode.
+
+    Returns ``(embedder, kind, degraded)`` where kind is one of:
+
+    * ``"transformers"`` -- real dense model loaded (sentence-transformers).
+    * ``"bm25_only"``    -- explicit degraded BM25-only mode (no dense model).
+
+    The previous "hash-fallback" (fake semantics) is intentionally NOT used:
+    when no real model is available we degrade to honest BM25-only with
+    ``degraded=True`` and a separate threshold (see the bm25_only hooks).
+    """
     try:
         from sentence_transformers import SentenceTransformer  # type: ignore
 
         model = SentenceTransformer(model_name)
-        return model, "transformers"
+        return model, "transformers", False
     except Exception:
-        return _HashEmbedding(model_name=model_name), "hash-fallback"
+        # No real dense backend available -> explicit degraded BM25-only mode.
+        # (The former _HashEmbedding "fake semantics" path is retired.)
+        return None, "bm25_only", True
+
+
+def _load_embedding_model(model_name: str):
+    """Deprecated: use :func:`_resolve_embedding_mode` instead.
+
+    Retained so any external importer of the old helper keeps working, but the
+    retriever no longer calls it (it now yields bm25_only + degraded=True).
+    """
+    emb, kind, _degraded = _resolve_embedding_mode(model_name)
+    return emb, kind
 
 
 # --------------------------------------------------------------------------- #
@@ -198,14 +220,27 @@ class FAQHit:
     utterance_text: str = ""
     # Provenance of the query variant ('original' | 'expanded' | 'alias_only').
     variant: str = "original"
+    # True when this hit came from the explicit degraded BM25-only mode
+    # (no dense embedding available).  Surfaced for observability/degraded flags.
+    degraded: bool = False
 
 
 class FAQHybridRetriever:
-    """Hybrid FAQ retriever: BM25 + multilingual embeddings (cosine).
+    """Hybrid FAQ retriever: BM25 + (optional) dense embeddings (cosine).
 
-    Defaults to ``BAAI/bge-m3`` when a GPU is available; otherwise uses a
-    lightweight CPU embedding path (``_HashEmbedding``) that needs no models.
+    Dense embeddings are used only when a real sentence-transformers model is
+    available.  Otherwise the retriever runs in an explicit **degraded BM25-only**
+    mode (``degraded=True``, ``method="bm25-only"``) with its own confidence
+    calibration (see ``bm25_only_calibration_center/slope``), separate from any
+    dense mode.  The old hash-embedding "fake semantics" path is retired.
     """
+
+    # bm25_only (degraded) calibration: independent sigmoid center/slope so the
+    # degraded mode's confidence threshold can be tuned separately from dense.
+    # Defaults mirror the observed BM25 range; overridable via kwargs.
+    bm25_only_calibration_center: float = 6.0
+    bm25_only_calibration_slope: float = 3.0
+    bm25_only_conf_cap: float = 0.95
 
     def __init__(
         self,
@@ -214,12 +249,15 @@ class FAQHybridRetriever:
         device: Optional[str] = None,
         bm25_weight: float = 0.5,
         emb_weight: float = 0.5,
+        degraded: Optional[bool] = None,
     ):
         self.db_path = db_path
         self.embedding_model = embedding_model
         self.device = device or ("cuda" if _gpu_available() else "cpu")
         self.bm25_weight = bm25_weight
         self.emb_weight = emb_weight
+        # Set by _build_index; allows forcing degraded mode for tests/bench.
+        self.degraded = bool(degraded) if degraded is not None else False
 
         self.questions: List[str] = []
         self.answers: List[str] = []
@@ -278,15 +316,26 @@ class FAQHybridRetriever:
             self.bm25 = _TokenBM25([tokenize(q) for q in self.questions])
 
         # Embeddings
-        self._embedder, self._embedder_kind = _load_embedding_model(self.embedding_model)
-        try:
-            if self._embedder_kind == "transformers":
+        # Phase 1: prefer a real dense model.  When sentence-transformers is
+        # unavailable (no torch/transformers, CPU-only, etc.) we do NOT use a
+        # fake hash embedding.  Instead we degrade to an explicit BM25-only
+        # mode (self.degraded=True) with its OWN calibrated threshold, so the
+        # behaviour and confidence semantics are honest and separate from any
+        # dense mode.  See _load_embedding_model / _resolve_embedding_mode.
+        self._embedder, self._embedder_kind, self.degraded = _resolve_embedding_mode(
+            self.embedding_model
+        )
+        if self._embedder_kind == "transformers":
+            try:
                 emb = self._embedder.encode(self.questions, convert_to_numpy=False, show_progress_bar=False)
                 self.embeddings = [list(map(float, e)) for e in emb]
-            else:
-                self.embeddings = self._embedder.encode(self.questions)
-        except Exception:
-            # If embedding fails for any reason, fall back to hash-only path.
+            except Exception:
+                # Embedding failed at encode time -> degrade to bm25_only.
+                self.embeddings = None
+                self._embedder_kind = "bm25_only"
+                self.degraded = True
+        else:
+            # bm25_only (degraded) or none: no dense vectors.
             self.embeddings = None
 
     # ------------------------------------------------------------------ #
@@ -324,28 +373,25 @@ class FAQHybridRetriever:
         bm25_s = self._bm25_scores(query)
         emb_s = self._emb_scores(query)
 
-        # Determine available methods
+        # Determine available modes.  Phase 1: no fake hash embeddings -- either a
+        # real dense model ("transformers") or explicit degraded BM25-only.
         has_bm25 = any(s > 0 for s in bm25_s) or True  # bm25 always available
         has_emb = len(emb_s) > 0
-        has_hash = self._embedder_kind == "hash-fallback"
+        dense_ok = (self._embedder_kind == "transformers") and has_emb and self.emb_weight > 0
+        degraded_bm25_only = (self._embedder_kind == "bm25_only") or self.degraded
 
-        # Ranking uses per-query-max normalization so the best candidate is
-        # always on top; but CONFIDENCE must reflect absolute relevance so
-        # out-of-domain queries do not falsely read as high-confidence hits.
-        if has_emb and self.emb_weight > 0:
+        if dense_ok:
             combined = [
                 self.bm25_weight * (b / (max(bm25_s) or 1.0))
                 + self.emb_weight * (e / (max(emb_s) or 1.0))
                 for b, e in zip(bm25_s, emb_s)
             ]
-            method = "bm25+emb" if self._embedder_kind == "transformers" else "bm25+hash"
-        elif self._embedder_kind == "hash-fallback" and has_hash and self.emb_weight > 0:
-            combined = [
-                self.bm25_weight * (b / (max(bm25_s) or 1.0))
-                + self.emb_weight * (e / (max(emb_s) or 1.0))
-                for b, e in zip(bm25_s, emb_s)
-            ]
-            method = "bm25+hash"
+            method = "bm25+emb"
+        elif degraded_bm25_only:
+            # Explicit degraded mode: pure BM25, flagged degraded, own
+            # calibration (below).  Never the old hash-embedding fusion.
+            combined = [b / (max(bm25_s) or 1.0) for b in bm25_s]
+            method = "bm25-only"
         else:
             combined = [b / (max(bm25_s) or 1.0) for b in bm25_s]
             method = "bm25-only"
@@ -408,25 +454,23 @@ class FAQHybridRetriever:
                 continue
 
             # Confidence: calibrated to absolute BM25 (not per-query-max).
-            # transformers embeddings use cosine (absolute, already ~[0,1]);
-            # hash-fallback / bm25-only use absolute BM25 with saturation.
-            if self._embedder_kind == "transformers" and emb_s:
+            # Dense (transformers) uses cosine (absolute, ~[0,1]); the degraded
+            # bm25_only mode uses its OWN sigmoid center/slope (separate from
+            # any dense tuning) so its threshold is independently calibratable.
+            if dense_ok and emb_s:
                 raw_emb = emb_s[i] / (max(emb_s) or 1.0)
                 raw_bm25 = bm25_s[i] / (max_bm25_abs or 1.0) if max_bm25_abs else 0.0
                 conf = 0.5 * raw_bm25 + 0.5 * max(0.0, raw_emb)
             else:
                 # Absolute BM25 -> calibrated confidence via saturating map.
-                # Scores < ~4 are treated as out-of-domain (low confidence);
-                # scores >= ~10 approach 1.0.  This keeps hash-fallback
-                # false positives (weather query ~2.7) below the escalation
-                # threshold while true matches (password ~17) stay high.
+                # Degraded bm25_only uses its dedicated center/slope; dense-less
+                # fallback uses the same dedicated params (no hash cap anymore).
                 abs_bm25 = bm25_adj[i]
-                # logistic-ish saturation calibrated to observed ranges
-                conf = 1.0 / (1.0 + math.exp(-(abs_bm25 - 6.0) / 3.0))
-                # For hash-fallback be extra conservative: blend with a mild
-                # BM25-only term so noisy bigrams cannot alone push high.
-                if self._embedder_kind == "hash-fallback":
-                    conf = min(conf, 0.95)
+                center = self.bm25_only_calibration_center
+                slope = self.bm25_only_calibration_slope
+                conf = 1.0 / (1.0 + math.exp(-(abs_bm25 - center) / slope))
+                if degraded_bm25_only:
+                    conf = min(conf, self.bm25_only_conf_cap)
             hits.append(
                 FAQHit(
                     query=query,
@@ -438,6 +482,7 @@ class FAQHybridRetriever:
                     method=method,
                     is_paraphrase=self.is_paraphrases[i],
                     utterance_text=self.questions[i],
+                    degraded=bool(degraded_bm25_only),
                 )
             )
         return hits

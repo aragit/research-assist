@@ -1107,9 +1107,11 @@ class QueryRouter:
                 }
             ]
             result.confidence = best.score
-            if "hash" in (best.method or ""):
+            # Phase 1: flag the explicit degraded BM25-only mode (the old
+            # hash-embedding fallback is retired).  Surfaced for observability.
+            if (best.method or "") in ("bm25-only",) or getattr(best, "degraded", False):
                 result.degraded_fallback = True
-                result.degraded_reason = f"lightweight embedding fallback (method={best.method})"
+                result.degraded_reason = f"degraded bm25-only mode (method={best.method})"
             return result
 
         # 6) No hits -> escalation
