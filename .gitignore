@@ -42,3 +42,5 @@ models/
 *.log
 tmp/
 /tmp/
+# sqlite-vec dense sidecars
+*.vec
