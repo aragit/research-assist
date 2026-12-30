@@ -1,0 +1,73 @@
+# Medario QA bot — Docker Compose (Days 11-14 packaging)
+#
+# Two runtime profiles are supported:
+#   gpu_vllm     -> vLLM OpenAI-compatible server (RTX / CUDA host)
+#   cpu_llamacpp -> llama.cpp / llama-server (CPU / home laptop)
+#
+# The bot itself runs in a small Python image and talks to whichever LLM
+# server is enabled via RUNTIME_PROFILE + *_BASE_URL.
+#
+# Quick start (CPU, no LLM image build needed here):
+#   docker compose --profile cpu_llamacpp up bot
+# Or with an external LLM server already running on the host:
+#   RUNTIME_PROFILE=cpu_llamacpp VLLM_BASE_URL=... docker compose up bot
+#
+# The LLM server services (vllm / llamacpp) are optional profiles; point
+# *_BASE_URL at a host-reachable server if you run them outside Docker.
+
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: medario-qa-bot:local
+    env_file:
+      - .env
+    environment:
+      # Default to CPU profile; override with --profile or environment.
+      RUNTIME_PROFILE: ${RUNTIME_PROFILE:-cpu_llamacpp}
+      VLLM_BASE_URL: ${VLLM_BASE_URL:-http://localhost:8000/v1}
+      LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-http://localhost:8080/v1}
+      VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+      LLAMACPP_MODEL: ${LLAMACPP_MODEL:-qwen2.5-7b-instruct-q4_k_m}
+      EXCLUDE_ARMED_FORCES: ${EXCLUDE_ARMED_FORCES:-false}
+      KB_PATH: ${KB_PATH:-data/processed/kb.sqlite}
+    volumes:
+      # Mount the KB and raw data so approvals/evals use the host copies.
+      - ./data/processed:/app/data/processed
+      - ./data/raw:/app/data/raw:ro
+      - ./docs:/app/docs:ro
+    ports:
+      - "7860:7860"   # Gradio UI (optional)
+      - "8000:8000"   # if bot exposes an HTTP server (not by default)
+    # The bot CLI/eval runs on demand; this container is mainly for the Gradio
+    # demo or a long-running process. For one-shot evals use the host scripts.
+    command: ["python", "-m", "src.app_demo", "--gradio", "--db", "/app/data/processed/kb.sqlite"]
+    restart: "unless-stopped"
+
+  # --- Optional LLM server profiles (start the matching one) ---------------
+  vllm:
+    image: vllm/vllm-openai:latest
+    profiles: ["gpu_vllm"]
+    ipc: host
+    environment:
+      VLLM_PORT: "8000"
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+    ports:
+      - "8000:8000"
+    # Adjust VLLM_MODEL / args for your model; example below.
+    command: >-
+      serve ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+      --port 8000 --served-model-name ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+
+  llamacpp:
+    # Replace with a llama.cpp GGUF-serving image that suits your setup.
+    # Example community image names vary; pin one you trust.
+    image: ggmlsharp/llama-server:latest
+    profiles: ["cpu_llamacpp"]
+    volumes:
+      - ./models:/models:ro
+    ports:
+      - "8080:8080"
+    command: ["-m", "/models/qwen2.5-7b-instruct-q4_k_m.gguf", "--port", "8080"]

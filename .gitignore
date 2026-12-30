@@ -1,0 +1,44 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Secrets / local config (keep the example, ignore real env)
+.env
+.env.*
+!.env.example
+
+# SQLite databases (production KB + eval temp copies)
+*.sqlite
+*.sqlite3
+*.db
+data/processed/kb.sqlite
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Large model files
+*.bin
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.h5
+models/
+*.llm
+
+# Logs / temp
+*.log
+tmp/
+/tmp/

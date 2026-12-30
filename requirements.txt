@@ -1,0 +1,17 @@
+# Python dependencies for the Medario QA bot.
+# Install with:  .venv/bin/pip install -r requirements.txt
+#
+# NOTE: sentence-transformers / torch are OPTIONAL.  When installed and a GPU
+# is available, the FAQ hybrid retriever uses BAAI/bge-m3 embeddings; otherwise
+# it falls back to a deterministic lightweight hash embedding (bm25+hash) which
+# is fully offline and has no heavy dependencies.
+
+# --- core (always required) ---
+openpyxl>=3.1          # reading the raw .xlsx sources in build_kb
+rapidfuzz>=3.0         # fuzzy matching in the deterministic KB lookup
+requests>=2.31         # HTTP client for the OpenAI-compatible LLM endpoint
+
+# --- optional: multilingual embeddings (FAQ hybrid retrieval) ---
+# Uncomment to enable BAAI/bge-m3 embeddings (needs a compatible torch/CUDA):
+# sentence-transformers>=2.7
+# torch>=2.0           # CPU build works; CUDA build for gpu_vllm boxes
