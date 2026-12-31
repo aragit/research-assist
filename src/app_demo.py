@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import uuid
 from typing import Optional
 
 from src.rag.router import (
@@ -40,7 +39,6 @@ from config.runtime import (
     RuntimeConfig,
     runtime_mode,
     degraded_mode,
-    load_runtime_config,
 )
 
 
@@ -59,9 +57,7 @@ def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "un
         + (f" (error: {res.insurance_error!r})" if res.insurance_error else "")
     )
     lines.append(f"Confidence: {res.confidence:.3f}")
-    # Phase 4: mode badges wired directly from config.runtime
     lines.append(f"Mode: {mode}")
-    # Phase 4: degraded mode badge
     if res.degraded_fallback:
         lines.append(f"Degraded fallback: YES - reason: {res.degraded_reason!r}")
     lines.append(f"Degraded mode: {degraded}")
@@ -73,18 +69,21 @@ def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "un
         lines.append(f"Escalation reason: {res.escalation_reason}")
     lines.append(f"Confidence: {res.confidence:.3f}")
 
-    # Phase 4: source IDs and mismatch warnings
     if show_sources and res.sources:
-        lines.append(f"Source IDs: {', '.join(str(s.get('id', '?')) for s in res.sources)}")
+        ids = [
+            str(s.get("id") or s.get("utterance_id") or s.get("intent_id") or "?")
+            for s in res.sources
+        ]
+        lines.append(f"Source IDs: {', '.join(ids)}")
     if res.cross_insurance_mismatch or res.insurance_mismatch_warning:
-        cim = res.insurance_mismatch_warning or ""
-        lines.append(f"Cross-insurance mismatch: {cim}")
+        lines.append(f"Cross-insurance mismatch: {res.insurance_mismatch_warning or ''}")
 
-    # Session & query metadata
     if res.metadata.get("session_id"):
         lines.append(f"Session: {res.metadata['session_id'][:12]}…")
     if res.metadata.get("query_id"):
         lines.append(f"Query ID: {res.metadata['query_id']}")
+    if res.metadata.get("kb_version"):
+        lines.append(f"kb_version: {res.metadata['kb_version']}")
 
     lines.append("")
 
@@ -98,7 +97,6 @@ def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "un
             lines.append(f"  [{i}] {json.dumps(s, ensure_ascii=False, default=str)}")
 
     if res.metadata:
-        # Only surface non-PII metadata fields
         m = res.metadata
         meta_parts = []
         if "kb_version" in m:
@@ -146,8 +144,7 @@ def handle_query(
     except Exception as e:
         # Phase 4: never silently leave previous answer frozen on screen.
         # Return a clear formatted error string so the UI can replace it.
-        error_text = f"""\
-Error processing query.
+        error_text = f"""\Error processing query.
 
 Route: escalation
 Insurance: unknown
@@ -201,8 +198,7 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
                 # Return a clear formatted error string so the UI can replace it.
                 from config.runtime import load_runtime_config
                 runtime_cfg = load_runtime_config()
-                error_text = f"""\
-Error processing query.
+                error_text = f"""\Error processing query.
 
 Route: escalation
 Insurance: unknown
