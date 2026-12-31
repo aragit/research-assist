@@ -105,6 +105,7 @@ def test_validator_no_sources_any_token_ungrounded():
 # runtime config
 # --------------------------------------------------------------------------- #
 def test_runtime_budget_defaults(monkeypatch):
+    monkeypatch.delenv("MEDARIO_RUNTIME_PROFILE", raising=False)
     monkeypatch.setenv("RUNTIME_PROFILE", "cpu_llamacpp")
     from config.runtime import load_runtime_config
 

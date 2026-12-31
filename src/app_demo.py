@@ -43,11 +43,7 @@ from config.runtime import (
 
 
 def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "unknown", degraded: str = "unknown") -> str:
-    """Render a RouterResult as clean executive output (NO raw JSON dumps).
-
-    Displays: Answer, Route, Insurance, Confidence, Mode, Degraded mode,
-    Source IDs, query_id, and cross-insurance mismatch warnings.
-    """
+    """Render a RouterResult as clean executive output (NO raw JSON dumps)."""
     lines = []
 
     lines.append(f"Answer: {res.answer_text or '(none - escalating)'}")
@@ -67,7 +63,6 @@ def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "un
         lines.append("LLM invoked: no (pure deterministic retrieval)")
     if res.escalation_reason:
         lines.append(f"Escalation reason: {res.escalation_reason}")
-    lines.append(f"Confidence: {res.confidence:.3f}")
 
     if show_sources and res.sources:
         ids = [
@@ -84,24 +79,6 @@ def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "un
         lines.append(f"Query ID: {res.metadata['query_id']}")
     if res.metadata.get("kb_version"):
         lines.append(f"kb_version: {res.metadata['kb_version']}")
-
-    lines.append("")
-
-    lines.append("Answer:")
-    lines.append(res.answer_text or "(none - escalating)")
-
-    if show_sources and res.sources:
-        lines.append("")
-        lines.append("Sources / citations:")
-        for i, s in enumerate(res.sources, 1):
-            lines.append(f"  [{i}] {json.dumps(s, ensure_ascii=False, default=str)}")
-
-    if res.metadata:
-        m = res.metadata
-        meta_parts = []
-        if "kb_version" in m:
-            meta_parts.append(f"kb_version={m['kb_version']}")
-        lines.append(f"Metadata: {', '.join(meta_parts) if meta_parts else 'none'}")
 
     return "\n".join(lines)
 
@@ -144,7 +121,7 @@ def handle_query(
     except Exception as e:
         # Phase 4: never silently leave previous answer frozen on screen.
         # Return a clear formatted error string so the UI can replace it.
-        error_text = f"""\Error processing query.
+        error_text = f"""Error processing query.
 
 Route: escalation
 Insurance: unknown
@@ -198,7 +175,7 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
                 # Return a clear formatted error string so the UI can replace it.
                 from config.runtime import load_runtime_config
                 runtime_cfg = load_runtime_config()
-                error_text = f"""\Error processing query.
+                error_text = f"""Error processing query.
 
 Route: escalation
 Insurance: unknown
