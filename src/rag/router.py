@@ -532,6 +532,9 @@ class QueryRouter:
         allow_llm_by_default: bool = True,
         min_sub_confidence: Optional[float] = None,
         decision_logger: Any = None,
+        runtime_config: Any = None,
+        rephrase_enabled: Optional[bool] = None,
+        validate_answers: Optional[bool] = None,
     ):
         self.db_path = db_path
         self.conf_threshold = conf_threshold
@@ -542,6 +545,29 @@ class QueryRouter:
         )
         # Phase 3 task 4: structured decision logger (optional).
         self._decision_logger = decision_logger
+        # Phase 4: runtime profile / rephrase gating.  When a RuntimeConfig is
+        # supplied (or loadable) the LLM rephrase is gated behind
+        # cfg.rephrase_enabled and bounded by cfg.llm_rephrase_timeout_ms.
+        # Deterministic templates remain authoritative for codes/search steps.
+        self._runtime_config = runtime_config
+        if self._runtime_config is None:
+            try:
+                from config.runtime import load_runtime_config
+
+                self._runtime_config = load_runtime_config()
+            except Exception:  # pragma: no cover
+                self._runtime_config = None
+        # Explicit per-constructor overrides win over the profile defaults.
+        self.rephrase_enabled = (
+            bool(getattr(self._runtime_config, "rephrase_enabled", False))
+            if rephrase_enabled is None
+            else bool(rephrase_enabled)
+        )
+        self.validate_answers = (
+            bool(getattr(self._runtime_config, "validate_answers", True))
+            if validate_answers is None
+            else bool(validate_answers)
+        )
         self.kb_fuzzy_threshold = kb_fuzzy_threshold
         self.faq_top_k = faq_top_k
         self.faq_margin = faq_margin
@@ -1183,13 +1209,25 @@ class QueryRouter:
 
     # ------------------------------------------------------------------ #
     def _maybe_llm_rephrase(self, query: str) -> Tuple[str, bool, str]:
-        """Optionally use the LLM to normalize/rephrase the query.
+        """Optionally use the LLM to normalize/rephrase the query (Phase 4).
 
-        Returns ``(rephrased_query, llm_invoked, degraded_reason)``.  The LLM
-        is only used to produce a search hint, never codes; if offline we fall
-        back to the original query.  If no LLM client/config is available, we
-        skip the LLM entirely (llm_invoked=False, no degradation).
+        GATED and BOUNDED:
+          * Only runs when ``self.rephrase_enabled`` is True (default False),
+            i.e. the deterministic path is authoritative unless explicitly
+            opted in.
+          * Bounded by the profile's ``llm_rephrase_timeout_ms`` (via
+            ``rephrase_budget``) and the end-to-end budget -- never a fixed
+            inline stub like 150-400ms.
+          * The LLM only produces a search hint; codes/numbers are still
+            extracted deterministically and validated against retrieved sources
+            by ``validator.validate_grounding`` before any answer is returned.
+
+        Returns ``(rephrased_query, llm_invoked, degraded_reason)``.  If offline
+        or disabled we fall back to the original query.
         """
+        # Phase 4: master gate.  Deterministic only unless explicitly enabled.
+        if not self.rephrase_enabled:
+            return query, False, ""
         # No LLM configured at all -> deterministic only.
         if self._llm is None and self._llm_config is None:
             return query, False, ""
@@ -1197,6 +1235,16 @@ class QueryRouter:
             return query, False, ""
         try:
             cfg = self._llm_config
+            # Phase 4: use the profile-bounded rephrase timeout, not an inline stub.
+            try:
+                from config.runtime import rephrase_budget
+
+                timeout_s = rephrase_budget(cfg)
+            except Exception:
+                timeout_s = min(getattr(cfg, "timeout_s", 5.0), 5.0)
+            if timeout_s <= 0:
+                # Rephrase disabled at the budget level -> stay deterministic.
+                return query, False, ""
             # We only ask the LLM to emit a short normalized search hint (no
             # codes).  If it degrades, we keep the original query.
             from src.llm.client import chat as _chat
@@ -1208,7 +1256,7 @@ class QueryRouter:
             res = _chat(
                 msgs,
                 cfg,
-                timeout_s=min(getattr(cfg, "timeout_s", 5.0), 5.0),
+                timeout_s=timeout_s,
                 fallback=query,
             )
             if res.ok and res.content:
@@ -1216,6 +1264,48 @@ class QueryRouter:
             return query, True, res.reason or "llm degraded"
         except Exception as e:  # pragma: no cover - defensive
             return query, True, f"llm error: {e}"
+
+    # ------------------------------------------------------------------ #
+    # Phase 4: deterministic answer validation (grounding gate).
+    # ------------------------------------------------------------------ #
+    def _validate_answer(
+        self,
+        answer: str,
+        sources: List[Dict[str, Any]],
+    ) -> Tuple[bool, str]:
+        """Grounding-gate a deterministic answer against retrieved sources.
+
+        Returns ``(ok, reason)``.  When ``self.validate_answers`` is False the
+        check is skipped (ok=True).  Extracts codes/ranges/URLs and requires
+        each to appear verbatim in the joined source text.  Used so the
+        deterministic templates cannot invent codes/numbers.
+        """
+        if not self.validate_answers:
+            return True, ""
+        if not answer:
+            return True, ""
+        try:
+            from src.rag.validator import validate_grounding
+
+            source_texts = []
+            for s in sources:
+                if not isinstance(s, dict):
+                    continue
+                # Gather every text-ish field from the source.
+                for k in ("search_method", "rahnama", "codes", "answer_text",
+                          "intent_question", "parent_answer"):
+                    v = s.get(k)
+                    if v:
+                        source_texts.append(str(v))
+            res = validate_grounding(answer, source_texts)
+            if res.ok:
+                return True, ""
+            violations = "; ".join(f"{v.kind}:{v.token}" for v in res.violations[:5])
+            return False, f"ungrounded tokens: {violations}"
+        except Exception as e:  # pragma: no cover - defensive
+            # Never let the validator itself break routing; treat as degraded
+            # but allow the answer through with a warning.
+            return True, f"validator error: {e}"
 
     # ------------------------------------------------------------------ #
     def _load_session_context(
@@ -1324,6 +1414,15 @@ class QueryRouter:
             if result.confidence < self.conf_threshold:
                 result.route = "escalation"
                 result.escalation_reason = f"kb low confidence ({result.confidence:.2f})"
+                self._maybe_log_pending(query, result, context=context)
+                return result
+            # Phase 4: grounding gate for deterministic templates (codes/search).
+            ok, reason = self._validate_answer(result.answer_text, result.sources)
+            if not ok:
+                result.route = "escalation"
+                result.degraded_fallback = True
+                result.degraded_reason = reason
+                result.escalation_reason = f"kb grounding failed: {reason}"
                 self._maybe_log_pending(query, result, context=context)
                 return result
             return result

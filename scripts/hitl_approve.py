@@ -460,6 +460,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_un.add_argument("row_id", type=int)
     p_un.add_argument("--agent-name", default=None)
 
+    p_edit = sub.add_parser(
+        "edit-intent",
+        help="Edit the intent/answer of a pending row with kb_version audit trail",
+    )
+    p_edit.add_argument("row_id", type=int)
+    p_edit.add_argument("--answer", default=None)
+    p_edit.add_argument("--file", default=None)
+    p_edit.add_argument("--target", default="faq_intent", choices=["faq_intent", "items_catalog"])
+    p_edit.add_argument("--agent-name", default=None)
+
     args = parser.parse_args(argv)
 
     if not os.path.exists(args.db):
@@ -499,6 +509,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_reject(args.db, args.row_id, reason=args.reason, agent_name=args.agent_name)
     elif args.cmd == "unapprove":
         return cmd_unapprove(args.db, args.row_id, agent_name=args.agent_name)
+    elif args.cmd == "edit-intent":
+        return cmd_edit_intent(args.db, args.row_id, args.answer, target=args.target,
+                               agent_name=args.agent_name, file_path=args.file)
     return 2
 
 
