@@ -145,10 +145,10 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
                 output = gr.Textbox(label="Response", lines=10)
 
         def ask(q, chip):
-            text, sid = handle_query(q, chip)
-            return text, sid
+            text, _ = handle_query(q, chip)
+            return text
 
-        submit.click(ask, [query, insurance_chip], [output, None])
+        submit.click(ask, [query, insurance_chip], [output])
         query.focus()
 
     return demo
