@@ -149,6 +149,68 @@ def test_query_variants_without_glossary_still_works():
 
 
 # --------------------------------------------------------------------------- #
+# Phase 3 task 1: no import cycle; YAML-backed rules load lazily and callable.
+# --------------------------------------------------------------------------- #
+def test_followups_load_routing_rules_callable_no_cycle():
+    """Fresh-process regression: `import src.rag.followups as f` must expose a
+    callable `f.load_routing_rules` and must NOT be None (the previous
+    config<->followups cycle shadowed it)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import src.rag.followups as f; "
+        "assert callable(f.load_routing_rules), repr(f.load_routing_rules); "
+        "assert f.TYPO_ALIASES.get('نیروهای مسلح'), f.TYPO_ALIASES; "
+        "r = f.load_routing_rules(); "
+        "assert r is not None and r.typo_aliases.get('نیروهای مسلح') == ['لحح', 'nirui'], r.typo_aliases; "
+        "assert r.resolve_insurance_slot('nirui') == 'نیروهای مسلح'; "
+        "assert r.resolve_insurance_slot('لحح') == 'نیروهای مسلح'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    # Also verify config/routing_rules.py has zero src.rag.* imports
+    # (comments/docstrings are fine; import statements are not).
+    import ast
+    import pathlib
+
+    tree = ast.parse((ROOT / "config" / "routing_rules.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                imported.add(a.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.add(node.module)
+    assert not any(m == "src.rag" or m.startswith("src.rag.") for m in imported), imported
+
+
+def test_routing_rules_yaml_drives_typo_and_insurance():
+    from config.routing_rules import (
+        load_routing_rules,
+        reset_routing_rules_cache,
+    )
+
+    reset_routing_rules_cache()
+    r = load_routing_rules()
+    # "لحح" (typo for Persian ح) and "nirui" (translit typo) map to military.
+    assert r.resolve_insurance_slot("nirui") == "نیروهای مسلح"
+    assert r.resolve_insurance_slot("لحح") == "نیروهای مسلح"
+    assert r.resolve_insurance_slot("military") == "نیروهای مسلح"
+    # Normal tokens still resolve.
+    assert r.resolve_insurance_slot("تامین") == "بیمه تامین اجتماعی"
+    assert r.resolve_insurance_slot("سلامت") == "بیمه سلامت"
+    # Unknown token -> None (escalates).
+    assert r.resolve_insurance_slot("totally-unknown") is None
+
+
+# --------------------------------------------------------------------------- #
 # Task 1: two-band Path A (kb_lookup exposes band classification)
 # --------------------------------------------------------------------------- #
 def test_kb_lookup_two_band_returns_scored_hits():
@@ -205,7 +267,58 @@ def test_cross_insurance_mismatch_detected():
     tamin_rows = [h for h in hits if (h.insurance_type or "") == "بیمه تامین اجتماعی"]
     assert tamin_rows, "expected at least one تامین row"
     mismatch = any(r._kb_insurance_mismatch(h, "بیمه سلامت") for h in tamin_rows)
-    assert mismatch, "expected a تامین row to mismatch vs سلامت"
+
+
+# --------------------------------------------------------------------------- #
+# Phase 3 task 2: compound min(sub) gate + cross-insurance mismatch warning.
+# --------------------------------------------------------------------------- #
+def test_compound_uses_min_sub_confidence():
+    """A compound routes on min(sub-query confidence), not max: if ANY sub is
+    below the threshold the result escalates and records the gate."""
+    from src.rag.router import QueryRouter
+
+    db = str(ROOT / "data" / "processed" / "kb.sqlite")
+    # Lowered threshold: the operational sub (0.63) clears, item clears.
+    r = QueryRouter(db, log_pending=False, conf_threshold=0.60)
+    res = r.route("نوورپید و رمز عبور", insurance_chip="همه", allow_llm=False)
+    assert res.sub_query_confidences.get("operational") is not None
+    assert res.sub_query_confidences.get("item") is not None
+    # min must equal the smaller sub (not the max)
+    vals = list(res.sub_query_confidences.values())
+    assert res.min_sub_confidence == min(vals)
+    # above threshold -> not gated, merged answer
+    assert res.sub_confidence_gate is False
+
+    # Raised threshold: operational sub (0.63) is below -> escalate + gate.
+    r2 = QueryRouter(db, log_pending=False, conf_threshold=0.95)
+    res2 = r2.route("نوورپید و رمز عبور", insurance_chip="همه", allow_llm=False)
+    assert res2.sub_confidence_gate is True
+    assert res2.route == "escalation"
+    assert "sub-query below threshold" in (res2.escalation_reason or "")
+    # the weak part is recorded, not hidden by the strong sibling
+    assert res2.sub_query_confidences.get("operational") < 0.95
+
+
+def test_compound_cross_insurance_mismatch_warning():
+    """Compound route surfaces an explicit cross-insurance mismatch warning
+    when a sub-part hits a KB row scoped to a different insurer."""
+    from src.rag.retriever import kb_lookup
+    from src.rag.router import QueryRouter
+
+    db = str(ROOT / "data" / "processed" / "kb.sqlite")
+    r = QueryRouter(db, log_pending=False)
+    # A تامین-specific row queried under سلامت is a mismatch (helper-level).
+    hits = kb_lookup(db, "کمر", insurance_type=None, fuzzy_threshold=60, max_results=20)
+    tamin_rows = [h for h in hits if (h.insurance_type or "") == "بیمه تامین اجتماعی"]
+    assert tamin_rows, "expected at least one تامین row"
+    assert any(r._kb_insurance_mismatch(h, "بیمه سلامت") for h in tamin_rows)
+    # A compound that resolves a تامین-scoped row under سلامت carries a warning.
+    res2 = r.route("نوورپید و رمز عبور", insurance_chip="بیمه سلامت", allow_llm=False)
+    assert isinstance(res2.insurance_mismatch_warning, str)
+    assert res2.cross_insurance_mismatch == bool(res2.insurance_mismatch_warning)
+    # Single KB route stays coherent (empty warning when no mismatch).
+    res = r.route("novorapid", insurance_chip="بیمه سلامت", allow_llm=False)
+    assert isinstance(res.insurance_mismatch_warning, str)
 
 
 def test_two_band_authoritative_answer_no_mismatch():

@@ -239,6 +239,12 @@ class RouterResult:
     # Phase 2: Path A two-band observability (kb route) and cross-insurance mismatch.
     kb_band: str = ""  # "authoritative" | "ambiguous" | "ambiguous_mismatch" | "alias_only" | "none"
     cross_insurance_mismatch: bool = False
+    # Phase 3: compound sub-query confidences + min() gate (see _compose_compound).
+    sub_query_confidences: Dict[str, float] = field(default_factory=dict)
+    min_sub_confidence: float = 0.0
+    sub_confidence_gate: bool = False  # True when min(sub) forced escalation
+    # Cross-insurance mismatch warning text surfaced to the caller/UI (Phase 3).
+    insurance_mismatch_warning: str = ""
     llm_invoked: bool = False
     escalation_reason: str = ""
     pending_logged: bool = False
@@ -524,9 +530,18 @@ class QueryRouter:
         llm_config: Any = None,
         log_pending: bool = True,
         allow_llm_by_default: bool = True,
+        min_sub_confidence: Optional[float] = None,
+        decision_logger: Any = None,
     ):
         self.db_path = db_path
         self.conf_threshold = conf_threshold
+        # Phase 3: min(sub-query) gate for compound queries.  When None, uses
+        # conf_threshold; set lower to allow a weaker sibling (still gated).
+        self.min_sub_confidence = (
+            conf_threshold if min_sub_confidence is None else float(min_sub_confidence)
+        )
+        # Phase 3 task 4: structured decision logger (optional).
+        self._decision_logger = decision_logger
         self.kb_fuzzy_threshold = kb_fuzzy_threshold
         self.faq_top_k = faq_top_k
         self.faq_margin = faq_margin
@@ -1435,6 +1450,7 @@ class QueryRouter:
         allow_llm: bool,
         insurance_provided: Optional[bool],
         context: Optional[Dict[str, Any]],
+        min_sub_confidence: Optional[float] = None,
     ) -> RouterResult:
         """Run an item sub-query and an operational sub-query; merge results.
 
@@ -1487,13 +1503,59 @@ class QueryRouter:
 
         merged.answer_text = "\n\n".join(parts)
         merged.sources = sources
-        merged.confidence = max(
-            item_res.confidence if item_res.route in ("kb", "faq") else 0.0,
-            op_res.confidence if op_res.route in ("kb", "faq") else 0.0,
-        )
+        # Phase 3: compound uses min(sub-query confidences), NOT max.  A
+        # compound is only fully answered when EVERY sub-query clears the
+        # threshold; a weak part (even if the other is strong) must not be
+        # hidden by the stronger sibling.
+        sub_confs: Dict[str, float] = {}
+        if item_res.route in ("kb", "faq"):
+            sub_confs["item"] = float(item_res.confidence)
+        if op_res.route in ("kb", "faq"):
+            sub_confs["operational"] = float(op_res.confidence)
+        merged.sub_query_confidences = sub_confs
+        merged.min_sub_confidence = min(sub_confs.values()) if sub_confs else 0.0
+
+        # Phase 3: explicit cross-insurance mismatch warning for compound routes
+        # (surface when either sub-part hit a KB row scoped to a different insurer).
+        warnings: List[str] = []
+        for _label, _r in (("item", item_res), ("operational", op_res)):
+            if getattr(_r, "cross_insurance_mismatch", False):
+                warnings.append(
+                    f"cross-insurance mismatch ({_label} part): "
+                    f"hit scoped to a different insurer than the query's "
+                    f"{merged.insurance_type!r}"
+                )
+        if item_res.insurance_error:
+            warnings.append(f"insurance_error (item): {item_res.insurance_error}")
+        if op_res.insurance_error:
+            warnings.append(f"insurance_error (operational): {op_res.insurance_error}")
+        merged.insurance_mismatch_warning = "; ".join(warnings)
+
         merged.degraded_fallback = item_res.degraded_fallback or op_res.degraded_fallback
         merged.degraded_reason = item_res.degraded_reason or op_res.degraded_reason
         merged.llm_invoked = item_res.llm_invoked or op_res.llm_invoked
+
+        # Phase 3: min(sub) gate.  If any answered sub-query is below the
+        # threshold we escalate (or refuse to answer on its own), rather than
+        # emitting a confident merged answer from the max.
+        gate_threshold = (
+            self.min_sub_confidence if min_sub_confidence is None else float(min_sub_confidence)
+        )
+        min_gate_ok = (
+            (not sub_confs) or merged.min_sub_confidence >= gate_threshold
+        )
+        if not min_gate_ok:
+            # Escalate even if a sibling answered strongly: the weak part is not
+            # safe to answer on its own and cannot be merged silently.
+            merged.route = "escalation"
+            merged.sub_confidence_gate = True
+            weak = [k for k, v in sub_confs.items() if v < gate_threshold]
+            merged.escalation_reason = (
+                "compound: sub-query below threshold "
+                f"({weak}=min {merged.min_sub_confidence:.2f} < {gate_threshold:.2f})"
+            )
+            self._maybe_log_pending(f"{item_query} || {op_query}", merged, context=context)
+            return merged
 
         if not any_answer or (item_res.route == "escalation" and op_res.route == "escalation"):
             # Neither part answerable -> escalate with combined context.
@@ -1565,6 +1627,9 @@ class QueryRouter:
         # the return value but SKIP the session load/save on the fast path
         # unless the call escalates (which needs the context for HITL).
         explicit_session = session_id or (context or {}).get("session_id")
+        # Phase 3 task 4: per-decision id + KB version for decision_logs.
+        query_id = uuid.uuid4().hex
+        kb_version = _kb_version_for(self.db_path)
         sess_id = explicit_session or _sessions.new_session_id()
         effective_context = dict(context or {})
         effective_context.setdefault("session_id", sess_id)
@@ -1625,6 +1690,7 @@ class QueryRouter:
                 allow_llm=allow_llm,
                 insurance_provided=insurance_provided,
                 context=effective_context,
+                min_sub_confidence=self.min_sub_confidence,
             )
             # Persist the exchange into the session (best-effort).  Only when the
             # caller is in a multi-turn session OR this escalated (so the
@@ -1693,7 +1759,71 @@ class QueryRouter:
                 pass
         if sess_id:
             result.metadata["session_id"] = sess_id
+        result.metadata["query_id"] = query_id
+        result.metadata["kb_version"] = kb_version
+        self._log_decision(
+            query=query,
+            result=result,
+            session_id=sess_id,
+            slots=sess_slots,
+            plan=plan,
+        )
         return result
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 task 4: structured decision logging (PII-redacted before write)
+    # ------------------------------------------------------------------ #
+    def _log_decision(
+        self,
+        *,
+        query: str,
+        result: "RouterResult",
+        session_id: Optional[str],
+        slots: Optional[Dict[str, Any]] = None,
+        plan: Optional[Any] = None,
+    ) -> None:
+        """Persist a structured decision row (best-effort, never raises).
+
+        Records query_id/session_id/normalized_query/slots/path_scores/route/
+        confidence/degraded/latency_ms_json/kb_version, with PII redaction
+        applied by the DecisionLogger before the write.
+        """
+        try:
+            logger = getattr(self, "_decision_logger", None)
+            if logger is None:
+                return
+            # path_scores: gather whatever provenance we have (kb band, sources).
+            path_scores: Dict[str, Any] = {}
+            if getattr(result, "kb_band", ""):
+                path_scores["kb_band"] = result.kb_band
+            if getattr(result, "cross_insurance_mismatch", False):
+                path_scores["cross_insurance_mismatch"] = True
+            if result.sources:
+                path_scores["n_sources"] = len(result.sources)
+            if plan is not None:
+                path_scores["compound"] = bool(getattr(plan, "compound", False))
+                path_scores["operational"] = bool(getattr(plan, "operational", False))
+            # latency breakdown (wall clock vs confidence) when available.
+            latency_ms_json = {
+                "route_ms": getattr(result, "metadata", {}).get("route_ms"),
+                "confidence": round(float(result.confidence or 0.0), 6),
+            }
+            latency_ms_json = {k: v for k, v in latency_ms_json.items() if v is not None}
+            logger.log(
+                query_id=getattr(result, "metadata", {}).get("query_id"),
+                session_id=session_id,
+                normalized_query=query,
+                slots=slots,
+                path_scores=path_scores,
+                route=result.route,
+                confidence=result.confidence,
+                degraded=bool(result.degraded_fallback),
+                latency_ms_json=latency_ms_json,
+                kb_version=getattr(result, "metadata", {}).get("kb_version"),
+            )
+        except Exception:
+            # Logging must never break routing.
+            pass
 
     # ------------------------------------------------------------------ #
     def _maybe_log_pending(
@@ -1784,12 +1914,41 @@ class QueryRouter:
 # CLI helper
 # --------------------------------------------------------------------------- #
 
+def _kb_version_for(db_path: Optional[str]) -> str:
+    """Cheap KB version string (table counts) for a db path.  Never raises."""
+    try:
+        if not db_path or not os.path.exists(db_path):
+            return "unknown"
+        conn = sqlite3.connect(db_path)
+        try:
+            parts = []
+            for t in ("kb_entries", "faq_intents", "faq_utterances"):
+                try:
+                    n = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    parts.append(f"{t}={n}")
+                except Exception:
+                    pass
+            return "|".join(parts) or "unknown"
+        finally:
+            conn.close()
+    except Exception:
+        return "unknown"
+
+
 def _print_result(res: RouterResult) -> None:
     print(f"route: {res.route}")
     print(f"insurance_type: {res.insurance_type!r} (error={res.insurance_error!r})")
     print(f"confidence: {res.confidence:.3f}")
     print(f"degraded_fallback: {res.degraded_fallback} reason={res.degraded_reason!r}")
     print(f"llm_invoked: {res.llm_invoked}  pending_logged: {res.pending_logged}")
+    if res.sub_query_confidences:
+        print(f"sub_query_confidences: {res.sub_query_confidences} (min={res.min_sub_confidence:.3f})")
+    if res.sub_confidence_gate:
+        print("sub_confidence_gate: TRUE (min(sub) below threshold -> escalation)")
+    if res.cross_insurance_mismatch or res.insurance_mismatch_warning:
+        print(f"cross_insurance_mismatch: {res.cross_insurance_mismatch}")
+    if res.insurance_mismatch_warning:
+        print(f"insurance_mismatch_warning: {res.insurance_mismatch_warning}")
     if res.escalation_reason:
         print(f"escalation_reason: {res.escalation_reason}")
     print(f"answer_text:\n{res.answer_text}")

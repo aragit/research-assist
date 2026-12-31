@@ -31,27 +31,116 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 
-# Canonical insurance values -> tokens that indicate a switch to them.
-INSURANCE_TOKENS = {
+# --------------------------------------------------------------------------- #
+# Routing rules: loaded from config/routing_rules.yaml (Phase 3 task 1).
+#
+# The import is LAZY (resolved inside _load_rules) to avoid an import cycle:
+# config/routing_rules.py is the YAML loader and must not import src.rag.* at
+# module scope, while this module resolves the loader on first use.  The
+# module-level constants below are populated from the YAML (with the hardcoded
+# values as fallback) so the lists remain importable/constants while their
+# authoritative source is the YAML.
+# --------------------------------------------------------------------------- #
+
+def _load_rules():
+    """Return cached RoutingRules, resolving the loader lazily.
+
+    Resolved on first call (not at import) so importing this module never
+    triggers config.routing_rules -> src.rag.* (which would be circular).
+    """
+    global _rules_cache
+    if _rules_cache is None:
+        try:
+            from config.routing_rules import load_routing_rules  # local/lazy import
+            _rules_cache = load_routing_rules()
+        except Exception:
+            _rules_cache = False  # sentinel: use hardcoded fallbacks
+    return _rules_cache if _rules_cache is not False else None
+
+
+_rules_cache = None
+
+# Hardcoded fallbacks (used only when the YAML is unreadable).
+_FALLBACK_INSURANCE_TOKENS = {
     "بیمه تامین اجتماعی": ["تامین", "social security", "tamin", "tmn"],
     "بیمه سلامت": ["سلامت", "health", "salamat", "smlt"],
     "نیروهای مسلح": ["مسلح", "military", "armed", "nirui"],
 }
-
-# Operational sub-intent keywords (login / password / SIAM / register / reset).
-OPERATIONAL_KEYWORDS = [
+_FALLBACK_OPERATIONAL_KEYWORDS = [
     "login", "log in", "sign in", "password", "pass word", "رمز", "رمز عبور",
     "سین", "siem", "siam", "سیام", "ثبت نام", "register", "reset", "بازیابی",
     "احراز هویت", "authentication", "ویژه", "connection",
     "متصل", "اتصال", "واسطه",
 ]
-
-# Item/KB keywords (drug / exam / code lookups).
-ITEM_KEYWORDS = [
+_FALLBACK_ITEM_KEYWORDS = [
     "novorapid", "sodium chloride", "ringer", "mri", "sonograph", "ointment",
     "dextrose", "prostat", "انسولین", "نوورپید", "سونوگرافی", "ام آر", "پماد",
     "سرم", "رینگر", "کد", "شماره", "قیمت",
 ]
+
+def _rules() -> Optional[Any]:
+    """Resolved RoutingRules (lazy) or None if the YAML/fallback is unavailable."""
+    return _load_rules()
+
+
+def _rules_or(attr: str, fallback: Any) -> Any:
+    r = _load_rules()
+    return getattr(r, attr, fallback) if r is not None else fallback
+
+
+def _reset_rules_cache() -> None:
+    """Reset the lazy rules cache (for tests / after YAML edits)."""
+    global _rules_cache
+    _rules_cache = None
+
+
+# Canonical insurance values -> tokens that indicate a switch to them.
+# Loaded from YAML on first use; falls back to the hardcoded map.
+INSURANCE_TOKENS: Dict[str, List[str]] = dict(
+    _rules_or("insurance_tokens", _FALLBACK_INSURANCE_TOKENS)
+)
+
+# Operational sub-intent keywords (login / password / SIAM / register / reset).
+OPERATIONAL_KEYWORDS: List[str] = list(
+    _rules_or("operational_keywords", _FALLBACK_OPERATIONAL_KEYWORDS)
+)
+
+# Item/KB keywords (drug / exam / code lookups).
+ITEM_KEYWORDS: List[str] = list(
+    _rules_or("item_keywords", _FALLBACK_ITEM_KEYWORDS)
+)
+
+# Ambiguous typo/near-miss tokens per insurance slot (e.g. "لحح" for the
+# Persian "ح" in "نیروهای مسلح", "nirui" transliteration typo).  Loaded from
+# YAML under typo_aliases.insurance_slot.
+TYPO_ALIASES: Dict[str, List[str]] = dict(
+    _rules_or("typo_aliases", {})
+)
+
+
+def load_routing_rules():
+    """Public accessor: returns the lazy RoutingRules (or None).
+
+    Exposed on this module so callers/tests can verify the wiring without
+    importing config.routing_rules directly (which would reintroduce the cycle).
+    """
+    return _load_rules()
+
+
+def resolve_insurance_token(token: str) -> Optional[str]:
+    """Map a raw token (incl. typo aliases like "لحح"/"nirui") to a canonical
+    insurance value, or None when unknown."""
+    r = _load_rules()
+    if r is not None:
+        return r.resolve_insurance_slot(token)
+    low = (token or "").lower()
+    for canonical, tokens in INSURANCE_TOKENS.items():
+        if low == str(canonical).lower():
+            return canonical
+        for t in tokens:
+            if low == str(t).lower():
+                return canonical
+    return None
 
 
 @dataclass
@@ -84,11 +173,18 @@ def _insurance_from_text(text: str) -> Optional[str]:
     low = text.lower()
     # Longest-match first to prefer "تامین اجتماعی" over "سلامت".
     for canonical, tokens in sorted(
-        INSURANCE_TOKENS.items(), key=lambda kv: -min(len(t) for t in kv[1])
+        INSURANCE_TOKENS.items(), key=lambda kv: -min(len(str(t)) for t in kv[1])
     ):
         for tok in tokens:
-            if tok in low:
+            if str(tok) in low:
                 return canonical
+    # typo aliases (e.g. "لحح" / "nirui" for military)
+    for canonical, typos in TYPO_ALIASES.items():
+        for t in typos:
+            if str(t).lower() == low or str(t).lower() in low:
+                # Whole-token or contained (with word-ish boundary) match.
+                if str(t).lower() == low or re.search(rf"(?<![\w]){re.escape(str(t).lower())}(?![\w])", low):
+                    return canonical
     return None
 
 

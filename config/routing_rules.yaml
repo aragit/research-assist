@@ -1,0 +1,95 @@
+# Medario routing rules (Phase 3) - extracted from the hardcoded keyword / typo
+# lists in src/rag/followups.py.
+#
+# This YAML is the single source of truth for the deterministic keyword lists
+# used by follow-up detection and compound splitting.  src/rag/followups.py
+# loads these at import time and keeps the hardcoded lists as fallbacks when the
+# YAML is unreadable (so behavior is unchanged if the file is missing).
+#
+# IMPORTANT: only match/categorize. These lists never invent drug codes, IDs,
+# or search strings.
+
+version: 4
+source:
+  - src/rag/followups.py::INSURANCE_TOKENS
+  - src/rag/followups.py::OPERATIONAL_KEYWORDS
+  - src/rag/followups.py::ITEM_KEYWORDS
+
+# --------------------------------------------------------------------------- #
+# Insurance tokens (canonical value -> tokens that indicate a switch to it)
+# --------------------------------------------------------------------------- #
+insurance_tokens:
+  بیمه تامین اجتماعی: [تامین, "social security", tamin, tmn]
+  بیمه سلامت: [سلامت, health, salamat, smlt]
+  نیروهای مسلح: [مسلح, military, armed, nirui]
+
+# --------------------------------------------------------------------------- #
+# Operational sub-intent keywords (login / password / SIAM / register / reset)
+# --------------------------------------------------------------------------- #
+operational_keywords:
+  - login
+  - "log in"
+  - "sign in"
+  - password
+  - "pass word"
+  - رمز
+  - "رمز عبور"
+  - سین
+  - siem
+  - siam
+  - سیام
+  - "ثبت نام"
+  - register
+  - reset
+  - بازیابی
+  - "احراز هویت"
+  - authentication
+  - ویژه
+  - connection
+  - متصل
+  - اتصال
+  - واسطه
+
+# --------------------------------------------------------------------------- #
+# Item/KB keywords (drug / exam / code lookups)
+# --------------------------------------------------------------------------- #
+item_keywords:
+  - novorapid
+  - "sodium chloride"
+  - ringer
+  - mri
+  - sonograph
+  - ointment
+  - dextrose
+  - prostat
+  - انسولین
+  - نوورپید
+  - سونوگرافی
+  - "ام آر"
+  - پماد
+  - سرم
+  - رینگر
+  - کد
+  - شماره
+  - قیمت
+
+# --------------------------------------------------------------------------- #
+# Ambiguous typo / near-miss token for the military-insured slot.
+#
+# "لحح" is an Arabic letter (ح) that users commonly type by mistake for the
+# Persian "ح" in "نیروهای مسلح"; "nirui" is a common transliteration typo
+# for "nirui"->"nirui"/"nirui" military.  Both are explicitly kept so the
+# military slot still matches instead of falling through to "unsupported".
+# --------------------------------------------------------------------------- #
+typo_aliases:
+  insurance_slot:
+    نیروهای مسلح:
+      - لحح
+      - nirui
+
+# --------------------------------------------------------------------------- #
+# Compound detection: a query is compound when it contains at least one item
+# keyword AND at least one operational keyword (see followups.resolve_followup).
+# --------------------------------------------------------------------------- #
+compound:
+  require_both: true
