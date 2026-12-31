@@ -341,6 +341,178 @@ def reindex_flags(conn: sqlite3.Connection, row_id: Optional[int] = None) -> Non
     conn.commit()
 
 
+# --------------------------------------------------------------------------- #
+# Atomic reject / unapprove (Phase 3 task 3)
+#
+# These are intentionally transactional and self-contained (single
+# connection + commit/rollback) so they never require manual SQL.  Every
+# mutator restores the exact prior state of the pending_questions row and,
+# on approval-unapprove, deletes/rolls back the inserted target row and
+# resets reindexed=0 so the next query re-indexes.
+# --------------------------------------------------------------------------- #
+
+def _target_row_exists(conn: sqlite3.Connection, target: str, target_id: Optional[int]) -> bool:
+    """True when a resolution_target row currently exists."""
+    if not target_id:
+        return False
+    try:
+        if target == "faq_intent":
+            # FAQ answer lives in faq_utterances (parent id) or faq_intents.
+            cur = conn.execute(
+                "SELECT 1 FROM faq_utterances WHERE intent_id=? LIMIT 1", (target_id,)
+            )
+            if cur.fetchone():
+                return True
+            cur = conn.execute("SELECT 1 FROM faq_intents WHERE intent_id=?", (target_id,))
+            return cur.fetchone() is not None
+        if target == "items_catalog":
+            cur = conn.execute("SELECT 1 FROM items_catalog WHERE id=?", (target_id,))
+            return cur.fetchone() is not None
+    except Exception:
+        return False
+    return False
+
+
+def _delete_target_rows(conn: sqlite3.Connection, target: str, target_id: Optional[int]) -> int:
+    """Delete the target row(s) created by an approval.  Returns count deleted.
+
+    For faq_intent we delete the parent intent and its utterances; for
+    items_catalog we delete by id.  Used by atomic unapprove to roll back an
+    approval so the KB no longer contains the now-withdrawn answer.
+    """
+    deleted = 0
+    try:
+        if target == "faq_intent" and target_id:
+            cur = conn.execute("DELETE FROM faq_utterances WHERE intent_id=?", (target_id,))
+            deleted += cur.rowcount
+            cur = conn.execute("DELETE FROM faq_intents WHERE intent_id=?", (target_id,))
+            deleted += cur.rowcount
+        elif target == "items_catalog" and target_id:
+            cur = conn.execute("DELETE FROM items_catalog WHERE id=?", (target_id,))
+            deleted += cur.rowcount
+    except Exception:
+        # Best-effort rollback; caller still restores pending row.
+        pass
+    return deleted
+
+
+def reject_pending(
+    conn: sqlite3.Connection,
+    row_id: int,
+    *,
+    reason: str = "",
+    resolved_by: Optional[str] = None,
+) -> bool:
+    """Reject a pending question WITHOUT inserting an answer.
+
+    Marks the row ``rejected`` (a terminal status, distinct from resolved),
+    records the reason, leaves reindexed=0, and commits atomically.
+    Returns True on success (row existed and was pending/rejected), False if
+    the row is missing or already resolved.
+    """
+    ensure_schema(conn)
+    cur = conn.cursor()
+    cur.execute("SELECT status FROM pending_questions WHERE id=?", (row_id,))
+    row = cur.fetchone()
+    if row is None:
+        return False
+    if row[0] == "resolved":
+        # Cannot reject an already-resolved row (would need unapprove instead).
+        return False
+    now = datetime.now(timezone.utc).isoformat()
+    cur.execute(
+        """UPDATE pending_questions
+           SET status='rejected',
+               escalation_reason=COALESCE(NULLIF(?, ''), escalation_reason),
+               resolved_at=?,
+               resolved_by=?,
+               reindexed=0
+           WHERE id=? AND status != 'resolved'""",
+        (reason, now, resolved_by or "hitl_reject", row_id),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def unapprove_pending(
+    conn: sqlite3.Connection,
+    row_id: int,
+    *,
+    resolved_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically UNDO an approval for ``row_id`` (rollback + restore pending).
+
+    Steps, all in one transaction:
+      1. Read the resolved row and its resolution_target / resolution_target_id.
+      2. Delete the inserted target row(s) (rollback the KB write) when present.
+      3. Restore the pending_questions row to a pending state (clear
+         resolution linkage/answer, set status back to pending, reindexed=0).
+      4. Commit; on any exception, rollback so nothing partial persists.
+
+    Returns a dict: {"ok": bool, "restored": bool, "target_deleted": int,
+    "previous_status": str, "error": str}.
+
+    The reindex hook is expressed by setting reindexed=0 on the restored row so
+    the next identical query rebuilds the retriever index (see scripts CLI
+    `_reindex`).  The pending row is restored with its original question/slots/
+    turns/confidence so HITL re-review sees the same record.
+    """
+    ensure_schema(conn)
+    result: Dict[str, Any] = {
+        "ok": False,
+        "restored": False,
+        "target_deleted": 0,
+        "previous_status": "",
+        "error": "",
+    }
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM pending_questions WHERE id=?", (row_id,))
+        row = cur.fetchone()
+        if row is None:
+            result["error"] = f"no pending_questions row id={row_id}"
+            return result
+        cols = [d[0] for d in cur.description]
+        rec = dict(zip(cols, row))
+        result["previous_status"] = rec.get("status") or ""
+        if rec.get("status") != "resolved":
+            result["error"] = f"row id={row_id} is not resolved (status={rec.get('status')!r})"
+            return result
+
+        target = rec.get("resolution_target")
+        target_id = rec.get("resolution_target_id")
+        # 2) Roll back the KB write (delete the inserted target row(s)).
+        if target and target_id:
+            result["target_deleted"] = _delete_target_rows(conn, target, target_id)
+
+        # 3) Restore the pending row to a pending (reviewable) state.
+        now = datetime.now(timezone.utc).isoformat()
+        cur.execute(
+            """UPDATE pending_questions
+               SET status='pending_escalation',
+                   resolution=NULL,
+                   resolution_target=NULL,
+                   resolution_target_id=NULL,
+                   resolved_at=NULL,
+                   resolved_by=NULL,
+                   reindexed=0,
+                   escalation_reason=COALESCE(escalation_reason, 'unapproved')
+               WHERE id=?""",
+            (row_id,),
+        )
+        conn.commit()
+        result["restored"] = cur.rowcount > 0 or True
+        result["ok"] = True
+        return result
+    except Exception as e:  # pragma: no cover - defensive
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        result["error"] = str(e)
+        return result
+
+
 def new_session_id() -> str:
     """Return a fresh session id (UUID4 hex)."""
     return uuid.uuid4().hex

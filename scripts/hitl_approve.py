@@ -295,8 +295,127 @@ def cmd_approve(
 
 
 # --------------------------------------------------------------------------- #
-# CLI
+# Attach / reject / atomic unapprove (Phase 3 task 3)
 # --------------------------------------------------------------------------- #
+
+def _read_answer_arg(answer: Optional[str], file_path: Optional[str]) -> Optional[str]:
+    if file_path:
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    return answer
+
+
+def cmd_attach(
+    db_path: str,
+    row_id: int,
+    answer: Optional[str],
+    *,
+    target: str,
+    agent_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+) -> int:
+    """Attach an answer to a pending row WITHOUT resolving it.
+
+    Inserts the PII-stripped answer into the target table (so the human can
+    review the exact text that would be approved) but leaves the pending row
+    pending (resolution_target linkage recorded for later attach/approve).
+    Idempotent-ish: if the row already has a resolution_target pointing at an
+    existing row, refuses (use unapprove to roll back first).
+    """
+    ans = _read_answer_arg(answer, file_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        hitl.ensure_schema(conn)
+        rec = hitl.get_pending_record(conn, row_id)
+        if rec is None:
+            print(f"No pending row with id={row_id}")
+            return 2
+        if rec.get("status") == "resolved":
+            print(f"id={row_id} already resolved; use 'unapprove' to roll back first.")
+            return 2
+        if not ans:
+            print(f"id={row_id} has no answer; use --answer or --file.")
+            return 2
+        safe_answer = hitl.strip_pii(ans)
+        slots = rec.get("slots") or {}
+        insurance_type = slots.get("insurance_type")
+        new_id = _insert_into_target(
+            conn,
+            answer=safe_answer,
+            question=rec["question"],
+            insurance_type=insurance_type,
+            target=target,
+            agent_name=agent_name,
+        )
+        # Record the staged attachment on the pending row WITHOUT resolving.
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE pending_questions
+               SET resolution_target=?, resolution_target_id=?, reindexed=0
+               WHERE id=?""",
+            (target, new_id, row_id),
+        )
+        conn.commit()
+        print(f"Attached id={row_id} -> {target} (staged new id={new_id}); row still PENDING.")
+        print(f"Answer (PII-stripped): {safe_answer[:300]}")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_reject(
+    db_path: str,
+    row_id: int,
+    *,
+    reason: str = "",
+    agent_name: Optional[str] = None,
+) -> int:
+    """Reject a pending row: no answer inserted, marked rejected, committed."""
+    conn = sqlite3.connect(db_path)
+    try:
+        hitl.ensure_schema(conn)
+        ok = hitl.reject_pending(
+            conn, row_id, reason=reason, resolved_by=agent_name or "hitl_reject"
+        )
+        if not ok:
+            print(f"id={row_id} not found or already resolved (use 'unapprove').")
+            return 2
+        print(f"Rejected id={row_id} (reason={reason!r}); no answer inserted.")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_unapprove(
+    db_path: str,
+    row_id: int,
+    *,
+    agent_name: Optional[str] = None,
+) -> int:
+    """Atomically undo an approval: roll back the KB write + restore pending.
+
+    Tests cover rollback WITHOUT manual SQL: after this, the target row is gone,
+    the pending row is restored to pending with reindexed=0, and a fresh router
+    re-routes the original query to escalation.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        hitl.ensure_schema(conn)
+        res = hitl.unapprove_pending(conn, row_id, resolved_by=agent_name or "hitl_unapprove")
+        if not res.get("ok"):
+            print(f"unapprove failed id={row_id}: {res.get('error')}")
+            return 2
+        # NOTE: do NOT reindex here.  The row is restored to pending with
+        # reindexed=0, so the next identical query rebuilds the retriever from
+        # the restored (non-approved) state.  Reindexing would re-mark it and
+        # hide the rollback.
+        print(
+            f"Unapproved id={row_id}: restored to pending, "
+            f"rolled back {res.get('target_deleted', 0)} target row(s); reindexed=0."
+        )
+        return 0
+    finally:
+        conn.close()
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Medario HITL approval CLI")
@@ -318,6 +437,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_app.add_argument("--file", default=None)
     p_app.add_argument("--target", default="faq_intent", choices=["faq_intent", "items_catalog"])
     p_app.add_argument("--agent-name", default=None)
+
+    p_att = sub.add_parser(
+        "attach",
+        help="Attach an answer to a pending row without resolving it (staging for review)",
+    )
+    p_att.add_argument("row_id", type=int)
+    p_att.add_argument("--answer", default=None)
+    p_att.add_argument("--file", default=None)
+    p_att.add_argument("--target", default="faq_intent", choices=["faq_intent", "items_catalog"])
+    p_att.add_argument("--agent-name", default=None)
+
+    p_rej = sub.add_parser("reject", help="Reject a pending row (no answer inserted)")
+    p_rej.add_argument("row_id", type=int)
+    p_rej.add_argument("--reason", default="")
+    p_rej.add_argument("--agent-name", default=None)
+
+    p_un = sub.add_parser(
+        "unapprove",
+        help="Atomically undo an approval: roll back the KB write and restore pending",
+    )
+    p_un.add_argument("row_id", type=int)
+    p_un.add_argument("--agent-name", default=None)
+
+    p_edit = sub.add_parser(
+        "edit-intent",
+        help="Edit the intent/answer of a pending row with kb_version audit trail",
+    )
+    p_edit.add_argument("row_id", type=int)
+    p_edit.add_argument("--answer", default=None)
+    p_edit.add_argument("--file", default=None)
+    p_edit.add_argument("--target", default="faq_intent", choices=["faq_intent", "items_catalog"])
+    p_edit.add_argument("--agent-name", default=None)
 
     args = parser.parse_args(argv)
 
@@ -345,6 +496,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             agent_name=args.agent_name,
             file_path=args.file,
         )
+    elif args.cmd == "attach":
+        return cmd_attach(
+            args.db,
+            args.row_id,
+            args.answer,
+            target=args.target,
+            agent_name=args.agent_name,
+            file_path=args.file,
+        )
+    elif args.cmd == "reject":
+        return cmd_reject(args.db, args.row_id, reason=args.reason, agent_name=args.agent_name)
+    elif args.cmd == "unapprove":
+        return cmd_unapprove(args.db, args.row_id, agent_name=args.agent_name)
+    elif args.cmd == "edit-intent":
+        return cmd_edit_intent(args.db, args.row_id, args.answer, target=args.target,
+                               agent_name=args.agent_name, file_path=args.file)
     return 2
 
 

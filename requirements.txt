@@ -11,6 +11,13 @@ openpyxl>=3.1          # reading the raw .xlsx sources in build_kb
 rapidfuzz>=3.0         # fuzzy matching in the deterministic KB lookup
 requests>=2.31         # HTTP client for the OpenAI-compatible LLM endpoint
 
+# --- Phase 1: vector store (sqlite-vec chosen; faiss kept as documented alt) ---
+sqlite-vec>=0.1.0      # single-file transactional vector store (in-place updates)
+faiss-cpu>=1.8         # optional alternative backend (IndexFlatIP) for bench/rebuild
+
+# --- test (dev) ---
+pytest>=8.0           # Phase 0 safety-net + CI grounding gate
+
 # --- optional: multilingual embeddings (FAQ hybrid retrieval) ---
 # Uncomment to enable BAAI/bge-m3 embeddings (needs a compatible torch/CUDA):
 # sentence-transformers>=2.7

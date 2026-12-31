@@ -236,6 +236,15 @@ class RouterResult:
     insurance_error: Optional[str] = None
     degraded_fallback: bool = False
     degraded_reason: str = ""
+    # Phase 2: Path A two-band observability (kb route) and cross-insurance mismatch.
+    kb_band: str = ""  # "authoritative" | "ambiguous" | "ambiguous_mismatch" | "alias_only" | "none"
+    cross_insurance_mismatch: bool = False
+    # Phase 3: compound sub-query confidences + min() gate (see _compose_compound).
+    sub_query_confidences: Dict[str, float] = field(default_factory=dict)
+    min_sub_confidence: float = 0.0
+    sub_confidence_gate: bool = False  # True when min(sub) forced escalation
+    # Cross-insurance mismatch warning text surfaced to the caller/UI (Phase 3).
+    insurance_mismatch_warning: str = ""
     llm_invoked: bool = False
     escalation_reason: str = ""
     pending_logged: bool = False
@@ -468,6 +477,41 @@ def _extract_item_topic(src: Any) -> Optional[str]:
     return None
 
 
+def _coverage_specificity(query: str, text: str) -> float:
+    """0-100 stem-prefix specificity boost for ``text`` vs ``query``.
+
+    Local equivalent of the removed ``_specificity_score`` (Phase 2 task 5):
+    used by KB/FAQ coverage so removing the retriever helper did not break
+    coverage.  Rewards candidates sharing the query's distinctive tokens via
+    stem-prefix matching (کمر matches کمری); 0 when no meaningful overlap.
+    """
+    from src.rag.retriever import _SPECIFIC_STOP, _stem_prefix, _tokens
+
+    if not query or not text:
+        return 0.0
+    qt_raw = _tokens(query)
+    tt_raw = _tokens(text)
+    if not qt_raw or not tt_raw:
+        return 0.0
+    q_stems = {_stem_prefix(t) for t in qt_raw if _stem_prefix(t) not in _SPECIFIC_STOP and t not in _SPECIFIC_STOP}
+    if not q_stems:
+        return 0.0
+    t_stems = {_stem_prefix(t) for t in tt_raw}
+    overlap = set()
+    for qs in q_stems:
+        if qs in t_stems:
+            overlap.add(qs)
+        else:
+            for ts in t_stems:
+                if len(qs) >= 3 and len(ts) >= 3 and (qs.startswith(ts) or ts.startswith(qs)):
+                    overlap.add(qs)
+                    break
+    if not overlap:
+        return 0.0
+    coverage = len(overlap) / len(q_stems)
+    return round(min(100.0, coverage * 100.0 * min(1.0, len(overlap) / 1.5 + 0.3)), 1)
+
+
 class QueryRouter:
     """Routes doctor queries to KB lookup, FAQ retrieval, or escalation."""
 
@@ -481,13 +525,49 @@ class QueryRouter:
         faq_margin: float = DEFAULT_FAQ_MARGIN,
         faq_high_conf: float = DEFAULT_FAQ_HIGH_CONF,
         faq_margin_accept: float = DEFAULT_FAQ_MARGIN_ACCEPT,
+        thresholds: Optional[Any] = None,
         llm_client: Any = None,
         llm_config: Any = None,
         log_pending: bool = True,
         allow_llm_by_default: bool = True,
+        min_sub_confidence: Optional[float] = None,
+        decision_logger: Any = None,
+        runtime_config: Any = None,
+        rephrase_enabled: Optional[bool] = None,
+        validate_answers: Optional[bool] = None,
     ):
         self.db_path = db_path
         self.conf_threshold = conf_threshold
+        # Phase 3: min(sub-query) gate for compound queries.  When None, uses
+        # conf_threshold; set lower to allow a weaker sibling (still gated).
+        self.min_sub_confidence = (
+            conf_threshold if min_sub_confidence is None else float(min_sub_confidence)
+        )
+        # Phase 3 task 4: structured decision logger (optional).
+        self._decision_logger = decision_logger
+        # Phase 4: runtime profile / rephrase gating.  When a RuntimeConfig is
+        # supplied (or loadable) the LLM rephrase is gated behind
+        # cfg.rephrase_enabled and bounded by cfg.llm_rephrase_timeout_ms.
+        # Deterministic templates remain authoritative for codes/search steps.
+        self._runtime_config = runtime_config
+        if self._runtime_config is None:
+            try:
+                from config.runtime import load_runtime_config
+
+                self._runtime_config = load_runtime_config()
+            except Exception:  # pragma: no cover
+                self._runtime_config = None
+        # Explicit per-constructor overrides win over the profile defaults.
+        self.rephrase_enabled = (
+            bool(getattr(self._runtime_config, "rephrase_enabled", False))
+            if rephrase_enabled is None
+            else bool(rephrase_enabled)
+        )
+        self.validate_answers = (
+            bool(getattr(self._runtime_config, "validate_answers", True))
+            if validate_answers is None
+            else bool(validate_answers)
+        )
         self.kb_fuzzy_threshold = kb_fuzzy_threshold
         self.faq_top_k = faq_top_k
         self.faq_margin = faq_margin
@@ -495,6 +575,19 @@ class QueryRouter:
         self.faq_margin_accept = faq_margin_accept
         self.log_pending = log_pending
         self.allow_llm_by_default = allow_llm_by_default
+        # Phase 2: YAML thresholds with per-retrieval_mode slots.  When provided
+        # (or loadable), they override the constructor defaults for the matching
+        # mode; the constructor params remain as explicit overrides.
+        if thresholds is None:
+            try:
+                from config.thresholds import load_thresholds
+
+                thresholds = load_thresholds()
+            except Exception:
+                thresholds = None
+        self.thresholds = thresholds
+        # Phase 2: glossary_terms EN<->FA synonyms (lazy-loaded).
+        self._glossary_synonyms: Optional[List[Tuple[str, str]]] = None
 
         # LLM: optionally inject a client/config.  By default we use the
         # OpenAI-compatible client from src.llm.client backed by
@@ -611,6 +704,10 @@ class QueryRouter:
 
         best_hits: List[KBHit] = []
         seen_ids = set()
+        # Phase 2 (task 1): KB lookup fetches at the normal threshold; the
+        # two-band classification (T_low/T_high) happens in _strict_best_kb
+        # via _kb_band so authoritative hits answer directly and ambiguous hits
+        # are only accepted when fully covering with no insurance mismatch.
         for idx, v in enumerate(variants):
             label = prov[idx] if idx < len(prov) else "original"
             kb_hits = kb_lookup(
@@ -658,12 +755,76 @@ class QueryRouter:
                 deduped.append(h)
         return deduped[: self.faq_top_k]
 
+    def _get_glossary_synonyms(self) -> List[Tuple[str, str]]:
+        if self._glossary_synonyms is None:
+            try:
+                from src.rag.followups import load_glossary_synonyms
+
+                self._glossary_synonyms = load_glossary_synonyms(self.db_path)
+            except Exception:
+                self._glossary_synonyms = []
+        return self._glossary_synonyms
+
     def _faq_route(self, query: str) -> List[FAQHit]:
         retriever = self._get_faq_retriever()
         if retriever is None:
             return []
+        # Phase 2: Path B hybrid (BM25 + sqlite-vec dense, RRF, gated reranker)
+        # when the resolved mode wants it and dense is usable.  The hybrid path
+        # returns hits with method/degraded provenance; the strict selector below
+        # still enforces the coverage/threshold policy.
+        want_tracking = _query_has_tracking_intent(query)
+        # Decide whether to prefer hybrid: if thresholds say hybrid_reranked or
+        # dense_bm25 AND the retriever can build a dense index.
+        mode_name = "dense_bm25"
+        try:
+            if self.thresholds is not None:
+                # If a reranker is enabled for hybrid_reranked and dense exists,
+                # prefer hybrid; otherwise BM25-only degraded is fine.
+                mode_name = "hybrid_reranked"
+        except Exception:
+            mode_name = "dense_bm25"
+        use_hybrid = False
+        try:
+            # Path B hybrid (BM25 + sqlite-vec dense, RRF) is the Phase 2 default
+            # for FAQ retrieval.  search_hybrid degrades gracefully to bm25_only
+            # when no dense runtime/model is present, so we can attempt it always
+            # and fall back to the BM25 path if it yields nothing.
+            if mode_name in ("hybrid_reranked", "dense_bm25"):
+                use_hybrid = True
+        except Exception:
+            use_hybrid = False
+
+        if use_hybrid:
+            try:
+                rerank_enabled = False
+                rerank_top_n = 10
+                if self.thresholds is not None:
+                    md = self.thresholds.for_mode("hybrid_reranked")
+                    rerank_enabled = md.rerank.enabled
+                    rerank_top_n = md.rerank.top_n
+                hits = retriever.search_hybrid(
+                    query,
+                    top_k=max(self.faq_top_k * 2, self.faq_top_k + 6),
+                    include_paraphrases=True,
+                    rerank_enabled=rerank_enabled,
+                    reranker_top_n=rerank_top_n,
+                )
+                if hits:
+                    # annotate variant/prov for the strict selector
+                    for h in hits:
+                        h.variant = "expanded"
+                    return hits
+            except Exception:
+                pass  # fall through to BM25 path below
         # Try variants with provenance; prefer original/expanded for answering.
-        variants = _followups.query_variants(query)
+        try:
+            variants = _followups.query_variants(
+                query, self._get_glossary_synonyms()
+            )
+        except TypeError:
+            # Older followups without glossary support.
+            variants = _followups.query_variants(query)
         prov = ["original"]
         if len(variants) > 1:
             prov.append("expanded")
@@ -722,7 +883,7 @@ class QueryRouter:
         so coincidental fuzzy matches (e.g. an eGFR lab entry for an
         app-registration query) are rejected while legitimate answers pass.
         """
-        from src.rag.retriever import _specificity_score, _tokens
+        from src.rag.retriever import _tokens
         from src.rag.followups import TERM_ALIASES
         form_to_latin: Dict[str, str] = {}
         persian_forms: List[str] = []
@@ -738,7 +899,7 @@ class QueryRouter:
         uncovered: List[str] = []
         strong_covered = False
         for t in q_tokens:
-            if _specificity_score(t, hay) > 0 or _specificity_score(hay, t) > 0:
+            if _coverage_specificity(t, hay) > 0 or _coverage_specificity(hay, t) > 0:
                 strong_covered = True
                 continue
             latin = form_to_latin.get(t.lower())
@@ -786,7 +947,69 @@ class QueryRouter:
         """
         return self._query_covered(query, hit)
 
-    def _strict_best_kb(self, hits: List[KBHit], query: str) -> Optional[KBHit]:
+    def _faq_mode_thresholds(self, hit: Optional[FAQHit]):
+        """Resolve YAML thresholds for the retrieval mode of ``hit``.
+
+        Mode is chosen from the hit's method: 'bm25-only' -> bm25_only
+        (degraded), anything with embeddings/rerank -> hybrid_reranked if a
+        reranker was used else dense_bm25.  Falls back to the constructor
+        defaults when no YAML thresholds are loaded.
+        """
+        if self.thresholds is None:
+            return None
+        method = (getattr(hit, "method", "") or "") if hit is not None else ""
+        if "bm25-only" in method or getattr(hit, "degraded", False):
+            name = "bm25_only"
+        elif "rerank" in method or "rrf" in method:
+            name = "hybrid_reranked"
+        else:
+            name = "dense_bm25"
+        return self.thresholds.for_mode(name)
+
+    def _kb_band(self, fuzzy_score: float) -> str:
+        """Path A two-band classification (task 1).
+
+        'authoritative' : >= T_high (bypass reranker; answer directly)
+        'ambiguous'     : >= T_low and < T_high (compare to Path B / flag
+                          cross-insurance mismatch; do not silently override)
+        'none'          : < T_low
+        """
+        if self.thresholds is None:
+            # fallback: single threshold (no two-band configured)
+            return "authoritative" if fuzzy_score >= self.kb_fuzzy_threshold else "none"
+        t_high = self.thresholds.kb_high_fuzzy
+        t_low = self.thresholds.kb_low_fuzzy
+        if fuzzy_score >= t_high:
+            return "authoritative"
+        if fuzzy_score >= t_low:
+            return "ambiguous"
+        return "none"
+
+    @staticmethod
+    def _kb_insurance_mismatch(hit: "KBHit", query_insurance: Optional[str]) -> bool:
+        """True when the hit's insurance scope does NOT cover the query's insurer
+        (and isn't a both-insurances row).  Used to surface a cross-insurance
+        mismatch warning instead of silently overriding the insurer."""
+        if not query_insurance:
+            return False
+        hit_ins = (hit.insurance_type or "").strip()
+        if not hit_ins or hit_ins == "هردو بیمه":
+            return False  # wildcard / both-insurances covers any
+        # Normalize a couple of common spellings.
+        def norm(x: str) -> str:
+            x = (x or "").lower()
+            return x.replace("تی", "ت").replace("ک", "ك")
+
+        q = norm(query_insurance)
+        h = norm(hit_ins)
+        if q in h or h in q:
+            return False
+        # specific insurer vs a different specific insurer
+        return True
+
+    def _strict_best_kb(
+        self, hits: List[KBHit], query: str, query_insurance: Optional[str] = None
+    ) -> Optional[KBHit]:
         """Return the best KB hit safe to answer under STRICT policy.
 
         Requires a confident hit from an 'original'/'expanded' variant whose
@@ -797,20 +1020,51 @@ class QueryRouter:
         Otherwise None -> caller escalates (never a closest-guess).
         """
         justify_q = _followups.expand_query_aliases(query)
-        # Prefer confident original/expanded hits that cover the query's terms.
-        # Coverage is checked against the expanded query (so Persian<->Latin
-        # aliases like نوورپید->novorapid count as covered) and against the
-        # original query.
+        # Phase 2 (task 1): two-band Path A selection.
+        #   - authoritative (>=T_high): answer directly (bypass reranker).
+        #   - ambiguous (T_low..T_high): only accept if it fully covers the query
+        #     AND has no cross-insurance mismatch vs the query's insurer; never
+        #     silently override an authoritative/different-scope hit.
+        # Resets the band/mismatch observability for the route.
+        self._last_kb_band = "none"
+        self._last_kb_mismatch = False
+        # Prefer authoritative covering hits.
         for h in hits:
-            if h.variant in ("original", "expanded") and (h.fuzzy_score / 100.0) >= self.conf_threshold:
-                if self._query_covered(query, h) or self._query_covered(justify_q, h):
-                    return h
+            band = self._kb_band(h.fuzzy_score)
+            if band != "authoritative":
+                continue
+            if h.variant not in ("original", "expanded"):
+                continue
+            if (h.fuzzy_score / 100.0) >= self.conf_threshold and (
+                self._query_covered(query, h) or self._query_covered(justify_q, h)
+            ):
+                self._last_kb_band = "authoritative"
+                return h
+        # Ambiguous band: accept only if fully covering and no insurance mismatch.
+        for h in hits:
+            band = self._kb_band(h.fuzzy_score)
+            if band != "ambiguous":
+                continue
+            if h.variant not in ("original", "expanded"):
+                continue
+            if (h.fuzzy_score / 100.0) >= self.conf_threshold and (
+                self._query_covered(query, h) or self._query_covered(justify_q, h)
+            ):
+                if self._kb_insurance_mismatch(h, query_insurance):
+                    # surface mismatch, do NOT silently override -> skip this hit
+                    self._last_kb_band = "ambiguous_mismatch"
+                    self._last_kb_mismatch = True
+                    continue
+                self._last_kb_band = "ambiguous"
+                return h
         # No confident original/expanded covering hit: allow an unambiguous
         # alias_only hit when the query is fully explained by it.
         for h in hits:
             if h.variant == "alias_only" and (h.fuzzy_score / 100.0) >= self.conf_threshold:
                 if self._alias_only_justified(justify_q, h):
+                    self._last_kb_band = "alias_only"
                     return h
+        self._last_kb_band = "none"
         return None
 
     def _strict_best_faq(self, hits: List[FAQHit], query: str) -> Optional[FAQHit]:
@@ -822,7 +1076,7 @@ class QueryRouter:
         candidate by a margin (or is very confident).  Otherwise None -> the
         caller escalates rather than guessing.
         """
-        from src.rag.retriever import _specificity_score, _tokens
+        from src.rag.retriever import _tokens
         from src.rag.followups import TERM_ALIASES
         form_to_latin: Dict[str, str] = {}
         persian_forms: List[str] = []
@@ -855,7 +1109,7 @@ class QueryRouter:
                 if t in _FAQ_QUESTION_WORDS:
                     # "کجا/چرا/چقدر/چند" describe the ask, not the subject.
                     continue
-                if _specificity_score(t, hay) > 0 or _specificity_score(hay, t) > 0:
+                if _coverage_specificity(t, hay) > 0 or _coverage_specificity(hay, t) > 0:
                     continue
                 latin = form_to_latin.get(t.lower())
                 if latin and latin.lower() in hay_lower:
@@ -907,48 +1161,73 @@ class QueryRouter:
                 # threshold - the boost is a ranking signal, not a policy change.
                 tracking.sort(key=lambda h: h.score, reverse=True)
                 ttop = tracking[0]
-                if ttop.score >= self.conf_threshold:
+                thr_t = self._faq_mode_thresholds(ttop) or self
+                if ttop.score >= thr_t.conf_threshold:
                     return ttop
+                # NOTE (Phase 2): we do NOT lower the confidence threshold for
+                # tracking.  If the top tracking hit is below threshold (e.g. no
+                # dense semantic model to lift it via RRF), the strict policy
+                # escalates rather than answer low-confidence.  In a deployment
+                # with a real dense encoder, the hybrid/RRF fusion raises the
+                # tracking hit above threshold and it resolves here.
             covering.sort(key=lambda h: h.score, reverse=True)
             top = covering[0]
-            if top.score < self.conf_threshold:
+            thr = self._faq_mode_thresholds(top) or self
+            thr_conf = thr.conf_threshold
+            thr_margin = thr.faq_margin
+            thr_high = thr.faq_high_conf
+            thr_accept = thr.faq_margin_accept
+            if top.score < thr_conf:
                 return None
             second = None
             for h in covering[1:]:
                 if h.intent_id != top.intent_id:
                     second = h
                     break
-            margin_ok = (second is None) or (top.score - second.score >= self.faq_margin)
-            high_conf_ok = top.score >= self.faq_high_conf
-            if margin_ok or high_conf_ok or top.score >= self.faq_margin_accept:
+            margin_ok = (second is None) or (top.score - second.score >= thr_margin)
+            high_conf_ok = top.score >= thr_high
+            if margin_ok or high_conf_ok or top.score >= thr_accept:
                 return top
             return None
         # No covering hit: fall back to margin-based acceptance (may still be
         # ambiguous -> escalate).
         strong.sort(key=lambda h: h.score, reverse=True)
         top = strong[0]
-        if top.score < self.conf_threshold:
+        thr = self._faq_mode_thresholds(top) or self
+        if top.score < thr.conf_threshold:
             return None
         second = None
         for h in strong[1:]:
             if h.intent_id != top.intent_id:
                 second = h
                 break
-        margin_ok = (second is None) or (top.score - second.score >= self.faq_margin)
-        high_conf_ok = top.score >= self.faq_high_conf
+        margin_ok = (second is None) or (top.score - second.score >= thr.faq_margin)
+        high_conf_ok = top.score >= thr.faq_high_conf
         if margin_ok or high_conf_ok:
             return top
         return None
 
     # ------------------------------------------------------------------ #
     def _maybe_llm_rephrase(self, query: str) -> Tuple[str, bool, str]:
-        """Optionally use the LLM to normalize/rephrase the query.
+        """Optionally use the LLM to normalize/rephrase the query (Phase 4).
 
-        Returns ``(rephrased_query, llm_invoked, degraded_reason)``.  The LLM
-        is only used to produce a search hint, never codes; if offline we fall
-        back to the original query.  If no LLM client/config is available, we
-        skip the LLM entirely (llm_invoked=False, no degradation).
+        GATED and BOUNDED:
+          * Only runs when ``self.rephrase_enabled`` is True (default False),
+            i.e. the deterministic path is authoritative unless explicitly
+            opted in.
+          * Bounded by the profile's ``llm_rephrase_timeout_ms`` (via
+            ``rephrase_budget``) and the end-to-end budget -- never a fixed
+            inline stub like 150-400ms.
+          * The LLM only produces a search hint; codes/numbers are still
+            extracted deterministically and validated against retrieved sources
+            by ``validator.validate_grounding`` before any answer is returned.
+
+        Returns ``(rephrased_query, llm_invoked, degraded_reason)``.  If offline
+        or disabled we fall back to the original query.
         """
+        # Phase 4: master gate.  Deterministic only unless explicitly enabled.
+        if not self.rephrase_enabled:
+            return query, False, ""
         # No LLM configured at all -> deterministic only.
         if self._llm is None and self._llm_config is None:
             return query, False, ""
@@ -956,6 +1235,16 @@ class QueryRouter:
             return query, False, ""
         try:
             cfg = self._llm_config
+            # Phase 4: use the profile-bounded rephrase timeout, not an inline stub.
+            try:
+                from config.runtime import rephrase_budget
+
+                timeout_s = rephrase_budget(cfg)
+            except Exception:
+                timeout_s = min(getattr(cfg, "timeout_s", 5.0), 5.0)
+            if timeout_s <= 0:
+                # Rephrase disabled at the budget level -> stay deterministic.
+                return query, False, ""
             # We only ask the LLM to emit a short normalized search hint (no
             # codes).  If it degrades, we keep the original query.
             from src.llm.client import chat as _chat
@@ -967,7 +1256,7 @@ class QueryRouter:
             res = _chat(
                 msgs,
                 cfg,
-                timeout_s=min(getattr(cfg, "timeout_s", 5.0), 5.0),
+                timeout_s=timeout_s,
                 fallback=query,
             )
             if res.ok and res.content:
@@ -975,6 +1264,48 @@ class QueryRouter:
             return query, True, res.reason or "llm degraded"
         except Exception as e:  # pragma: no cover - defensive
             return query, True, f"llm error: {e}"
+
+    # ------------------------------------------------------------------ #
+    # Phase 4: deterministic answer validation (grounding gate).
+    # ------------------------------------------------------------------ #
+    def _validate_answer(
+        self,
+        answer: str,
+        sources: List[Dict[str, Any]],
+    ) -> Tuple[bool, str]:
+        """Grounding-gate a deterministic answer against retrieved sources.
+
+        Returns ``(ok, reason)``.  When ``self.validate_answers`` is False the
+        check is skipped (ok=True).  Extracts codes/ranges/URLs and requires
+        each to appear verbatim in the joined source text.  Used so the
+        deterministic templates cannot invent codes/numbers.
+        """
+        if not self.validate_answers:
+            return True, ""
+        if not answer:
+            return True, ""
+        try:
+            from src.rag.validator import validate_grounding
+
+            source_texts = []
+            for s in sources:
+                if not isinstance(s, dict):
+                    continue
+                # Gather every text-ish field from the source.
+                for k in ("search_method", "rahnama", "codes", "answer_text",
+                          "intent_question", "parent_answer"):
+                    v = s.get(k)
+                    if v:
+                        source_texts.append(str(v))
+            res = validate_grounding(answer, source_texts)
+            if res.ok:
+                return True, ""
+            violations = "; ".join(f"{v.kind}:{v.token}" for v in res.violations[:5])
+            return False, f"ungrounded tokens: {violations}"
+        except Exception as e:  # pragma: no cover - defensive
+            # Never let the validator itself break routing; treat as degraded
+            # but allow the answer through with a warning.
+            return True, f"validator error: {e}"
 
     # ------------------------------------------------------------------ #
     def _load_session_context(
@@ -1056,10 +1387,12 @@ class QueryRouter:
         # STRICT POLICY: answer only from a confident original/expanded hit.
         # A hit that exists ONLY via the broad alias_only variant (with no
         # confident original/expanded match) must NOT be answered - escalate.
-        strict_kb = self._strict_best_kb(kb_hits, query)
+        strict_kb = self._strict_best_kb(kb_hits, query, insurance_type)
         if strict_kb is not None:
             best = strict_kb
             result.route = "kb"
+            result.kb_band = getattr(self, "_last_kb_band", "none")
+            result.cross_insurance_mismatch = bool(getattr(self, "_last_kb_mismatch", False))
             result.answer_text = best.search_method or ""
             if best.codes:
                 result.answer_text = (result.answer_text + "\n" if result.answer_text else "") + f"[codes] {best.codes}"
@@ -1081,6 +1414,15 @@ class QueryRouter:
             if result.confidence < self.conf_threshold:
                 result.route = "escalation"
                 result.escalation_reason = f"kb low confidence ({result.confidence:.2f})"
+                self._maybe_log_pending(query, result, context=context)
+                return result
+            # Phase 4: grounding gate for deterministic templates (codes/search).
+            ok, reason = self._validate_answer(result.answer_text, result.sources)
+            if not ok:
+                result.route = "escalation"
+                result.degraded_fallback = True
+                result.degraded_reason = reason
+                result.escalation_reason = f"kb grounding failed: {reason}"
                 self._maybe_log_pending(query, result, context=context)
                 return result
             return result
@@ -1107,9 +1449,11 @@ class QueryRouter:
                 }
             ]
             result.confidence = best.score
-            if "hash" in (best.method or ""):
+            # Phase 1: flag the explicit degraded BM25-only mode (the old
+            # hash-embedding fallback is retired).  Surfaced for observability.
+            if (best.method or "") in ("bm25-only",) or getattr(best, "degraded", False):
                 result.degraded_fallback = True
-                result.degraded_reason = f"lightweight embedding fallback (method={best.method})"
+                result.degraded_reason = f"degraded bm25-only mode (method={best.method})"
             return result
 
         # 6) No hits -> escalation
@@ -1205,6 +1549,7 @@ class QueryRouter:
         allow_llm: bool,
         insurance_provided: Optional[bool],
         context: Optional[Dict[str, Any]],
+        min_sub_confidence: Optional[float] = None,
     ) -> RouterResult:
         """Run an item sub-query and an operational sub-query; merge results.
 
@@ -1257,13 +1602,59 @@ class QueryRouter:
 
         merged.answer_text = "\n\n".join(parts)
         merged.sources = sources
-        merged.confidence = max(
-            item_res.confidence if item_res.route in ("kb", "faq") else 0.0,
-            op_res.confidence if op_res.route in ("kb", "faq") else 0.0,
-        )
+        # Phase 3: compound uses min(sub-query confidences), NOT max.  A
+        # compound is only fully answered when EVERY sub-query clears the
+        # threshold; a weak part (even if the other is strong) must not be
+        # hidden by the stronger sibling.
+        sub_confs: Dict[str, float] = {}
+        if item_res.route in ("kb", "faq"):
+            sub_confs["item"] = float(item_res.confidence)
+        if op_res.route in ("kb", "faq"):
+            sub_confs["operational"] = float(op_res.confidence)
+        merged.sub_query_confidences = sub_confs
+        merged.min_sub_confidence = min(sub_confs.values()) if sub_confs else 0.0
+
+        # Phase 3: explicit cross-insurance mismatch warning for compound routes
+        # (surface when either sub-part hit a KB row scoped to a different insurer).
+        warnings: List[str] = []
+        for _label, _r in (("item", item_res), ("operational", op_res)):
+            if getattr(_r, "cross_insurance_mismatch", False):
+                warnings.append(
+                    f"cross-insurance mismatch ({_label} part): "
+                    f"hit scoped to a different insurer than the query's "
+                    f"{merged.insurance_type!r}"
+                )
+        if item_res.insurance_error:
+            warnings.append(f"insurance_error (item): {item_res.insurance_error}")
+        if op_res.insurance_error:
+            warnings.append(f"insurance_error (operational): {op_res.insurance_error}")
+        merged.insurance_mismatch_warning = "; ".join(warnings)
+
         merged.degraded_fallback = item_res.degraded_fallback or op_res.degraded_fallback
         merged.degraded_reason = item_res.degraded_reason or op_res.degraded_reason
         merged.llm_invoked = item_res.llm_invoked or op_res.llm_invoked
+
+        # Phase 3: min(sub) gate.  If any answered sub-query is below the
+        # threshold we escalate (or refuse to answer on its own), rather than
+        # emitting a confident merged answer from the max.
+        gate_threshold = (
+            self.min_sub_confidence if min_sub_confidence is None else float(min_sub_confidence)
+        )
+        min_gate_ok = (
+            (not sub_confs) or merged.min_sub_confidence >= gate_threshold
+        )
+        if not min_gate_ok:
+            # Escalate even if a sibling answered strongly: the weak part is not
+            # safe to answer on its own and cannot be merged silently.
+            merged.route = "escalation"
+            merged.sub_confidence_gate = True
+            weak = [k for k, v in sub_confs.items() if v < gate_threshold]
+            merged.escalation_reason = (
+                "compound: sub-query below threshold "
+                f"({weak}=min {merged.min_sub_confidence:.2f} < {gate_threshold:.2f})"
+            )
+            self._maybe_log_pending(f"{item_query} || {op_query}", merged, context=context)
+            return merged
 
         if not any_answer or (item_res.route == "escalation" and op_res.route == "escalation"):
             # Neither part answerable -> escalate with combined context.
@@ -1335,6 +1726,9 @@ class QueryRouter:
         # the return value but SKIP the session load/save on the fast path
         # unless the call escalates (which needs the context for HITL).
         explicit_session = session_id or (context or {}).get("session_id")
+        # Phase 3 task 4: per-decision id + KB version for decision_logs.
+        query_id = uuid.uuid4().hex
+        kb_version = _kb_version_for(self.db_path)
         sess_id = explicit_session or _sessions.new_session_id()
         effective_context = dict(context or {})
         effective_context.setdefault("session_id", sess_id)
@@ -1395,6 +1789,7 @@ class QueryRouter:
                 allow_llm=allow_llm,
                 insurance_provided=insurance_provided,
                 context=effective_context,
+                min_sub_confidence=self.min_sub_confidence,
             )
             # Persist the exchange into the session (best-effort).  Only when the
             # caller is in a multi-turn session OR this escalated (so the
@@ -1463,7 +1858,71 @@ class QueryRouter:
                 pass
         if sess_id:
             result.metadata["session_id"] = sess_id
+        result.metadata["query_id"] = query_id
+        result.metadata["kb_version"] = kb_version
+        self._log_decision(
+            query=query,
+            result=result,
+            session_id=sess_id,
+            slots=sess_slots,
+            plan=plan,
+        )
         return result
+
+    # ------------------------------------------------------------------ #
+    # Phase 3 task 4: structured decision logging (PII-redacted before write)
+    # ------------------------------------------------------------------ #
+    def _log_decision(
+        self,
+        *,
+        query: str,
+        result: "RouterResult",
+        session_id: Optional[str],
+        slots: Optional[Dict[str, Any]] = None,
+        plan: Optional[Any] = None,
+    ) -> None:
+        """Persist a structured decision row (best-effort, never raises).
+
+        Records query_id/session_id/normalized_query/slots/path_scores/route/
+        confidence/degraded/latency_ms_json/kb_version, with PII redaction
+        applied by the DecisionLogger before the write.
+        """
+        try:
+            logger = getattr(self, "_decision_logger", None)
+            if logger is None:
+                return
+            # path_scores: gather whatever provenance we have (kb band, sources).
+            path_scores: Dict[str, Any] = {}
+            if getattr(result, "kb_band", ""):
+                path_scores["kb_band"] = result.kb_band
+            if getattr(result, "cross_insurance_mismatch", False):
+                path_scores["cross_insurance_mismatch"] = True
+            if result.sources:
+                path_scores["n_sources"] = len(result.sources)
+            if plan is not None:
+                path_scores["compound"] = bool(getattr(plan, "compound", False))
+                path_scores["operational"] = bool(getattr(plan, "operational", False))
+            # latency breakdown (wall clock vs confidence) when available.
+            latency_ms_json = {
+                "route_ms": getattr(result, "metadata", {}).get("route_ms"),
+                "confidence": round(float(result.confidence or 0.0), 6),
+            }
+            latency_ms_json = {k: v for k, v in latency_ms_json.items() if v is not None}
+            logger.log(
+                query_id=getattr(result, "metadata", {}).get("query_id"),
+                session_id=session_id,
+                normalized_query=query,
+                slots=slots,
+                path_scores=path_scores,
+                route=result.route,
+                confidence=result.confidence,
+                degraded=bool(result.degraded_fallback),
+                latency_ms_json=latency_ms_json,
+                kb_version=getattr(result, "metadata", {}).get("kb_version"),
+            )
+        except Exception:
+            # Logging must never break routing.
+            pass
 
     # ------------------------------------------------------------------ #
     def _maybe_log_pending(
@@ -1554,12 +2013,41 @@ class QueryRouter:
 # CLI helper
 # --------------------------------------------------------------------------- #
 
+def _kb_version_for(db_path: Optional[str]) -> str:
+    """Cheap KB version string (table counts) for a db path.  Never raises."""
+    try:
+        if not db_path or not os.path.exists(db_path):
+            return "unknown"
+        conn = sqlite3.connect(db_path)
+        try:
+            parts = []
+            for t in ("kb_entries", "faq_intents", "faq_utterances"):
+                try:
+                    n = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    parts.append(f"{t}={n}")
+                except Exception:
+                    pass
+            return "|".join(parts) or "unknown"
+        finally:
+            conn.close()
+    except Exception:
+        return "unknown"
+
+
 def _print_result(res: RouterResult) -> None:
     print(f"route: {res.route}")
     print(f"insurance_type: {res.insurance_type!r} (error={res.insurance_error!r})")
     print(f"confidence: {res.confidence:.3f}")
     print(f"degraded_fallback: {res.degraded_fallback} reason={res.degraded_reason!r}")
     print(f"llm_invoked: {res.llm_invoked}  pending_logged: {res.pending_logged}")
+    if res.sub_query_confidences:
+        print(f"sub_query_confidences: {res.sub_query_confidences} (min={res.min_sub_confidence:.3f})")
+    if res.sub_confidence_gate:
+        print("sub_confidence_gate: TRUE (min(sub) below threshold -> escalation)")
+    if res.cross_insurance_mismatch or res.insurance_mismatch_warning:
+        print(f"cross_insurance_mismatch: {res.cross_insurance_mismatch}")
+    if res.insurance_mismatch_warning:
+        print(f"insurance_mismatch_warning: {res.insurance_mismatch_warning}")
     if res.escalation_reason:
         print(f"escalation_reason: {res.escalation_reason}")
     print(f"answer_text:\n{res.answer_text}")

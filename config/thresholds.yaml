@@ -1,0 +1,61 @@
+# Phase 2 calibration thresholds, separated per retrieval_mode.
+#
+# Slots:
+#   hybrid_reranked  - Path B fused BM25+dense + reranker
+#   dense_bm25       - Path B BM25 + dense (no reranker / reranker unavailable)
+#   bm25_only        - degraded BM25-only (no dense model)
+#
+# KB two-band (Path A):
+#   kb.high_fuzzy  : >= this => authoritative exact hit (bypass reranker)
+#   kb.low_fuzzy   : >= this (and < high) => ambiguous band (compare to Path B)
+#
+# These REPLACE the former magic constants in src/rag/router.py
+# (DEFAULT_CONF_THRESHOLD, DEFAULT_KB_FUZZY_THRESHOLD, DEFAULT_FAQ_MARGIN,
+#  DEFAULT_FAQ_HIGH_CONF, DEFAULT_FAQ_MARGIN_ACCEPT).  Values are starting
+# points; re-calibrate on the held-out golden split per the architecture spec.
+version: 2
+defaults:
+  conf_threshold: 0.60
+  faq_margin: 0.20
+  faq_high_conf: 0.88
+  faq_margin_accept: 0.66
+
+kb:
+  # RapidFuzz token_set_ratio (0-100) two-band
+  low_fuzzy: 60
+  high_fuzzy: 80
+
+retrieval_modes:
+  hybrid_reranked:
+    conf_threshold: 0.62
+    faq_margin: 0.18
+    faq_high_conf: 0.90
+    faq_margin_accept: 0.68
+    rerank:
+      enabled: true
+      top_n: 10
+      # component budget guard: if reranker p95 would breach e2e budget, disable
+      on_budget_breach: degrade
+  dense_bm25:
+    conf_threshold: 0.60
+    faq_margin: 0.20
+    faq_high_conf: 0.88
+    faq_margin_accept: 0.66
+    rerank:
+      enabled: false
+  bm25_only:
+    conf_threshold: 0.60
+    faq_margin: 0.20
+    faq_high_conf: 0.88
+    faq_margin_accept: 0.66
+    # degraded BM25-only calibration (separate from dense) -- matches the
+    # retriever's bm25_only calibration defaults (center 6, slope 3, cap 0.95)
+    calibration:
+      center: 6.0
+      slope: 3.0
+      conf_cap: 0.95
+
+# Glossary-driven query expansion (EN<->FA synonyms) on/off + limits.
+glossary_expansion:
+  enabled: true
+  max_terms: 8
