@@ -174,6 +174,9 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
         # Executive output area (persistent, updated per query)
         output = gr.Textbox(label="Response", lines=12, interactive=False)
 
+        # Session state (persistent per Gradio session, fresh on reload)
+        session_state = gr.State(None)
+
         with gr.Row():
             with gr.Column():
                 gr.Markdown("### Insurance selector")
@@ -189,13 +192,10 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
             with gr.Column():
                 gr.Markdown("### Results")
 
-        # Session tracking (fresh per query)
-        session_id = str(uuid.uuid4().hex)
-
-        def ask(q, chip):
+        def ask(q, chip, sid):
             try:
-                text, sid = handle_query(q, chip, session_id=session_id)
-                return text, sid
+                text, sid_out = handle_query(q, chip, session_id=sid)
+                return text, sid_out
             except Exception as e:
                 # Phase 4: never silently leave previous answer frozen on screen.
                 # Return a clear formatted error string so the UI can replace it.
@@ -220,15 +220,15 @@ Answer: Error: {str(e)[:200]}
         # Submit query
         submit.click(
             fn=ask,
-            inputs=[query, insurance_chip],
-            outputs=[output, session_id],
+            inputs=[query, insurance_chip, session_state],
+            outputs=[output, session_state],
         )
 
         # Clear / New query button — resets query, output, and starts a fresh session
         clear.click(
-            fn=lambda: (gr.update(value=""), gr.update(value=""), str(uuid.uuid4().hex)),
+            fn=lambda: (gr.update(value=""), gr.update(value=""), None),
             inputs=[],
-            outputs=[query, output, session_id],
+            outputs=[query, output, session_state],
         )
 
         query.focus()
