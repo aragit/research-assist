@@ -44,7 +44,12 @@ class RuntimeConfig:
 
 
 def _profile_from_env() -> str:
-    raw = os.getenv("RUNTIME_PROFILE", "prod_gpu").strip().lower()
+    # Phase 4: honor MEDARIO_RUNTIME_PROFILE (preferred), fall back to
+    # RUNTIME_PROFILE, default to cpu_dev (not prod_gpu).
+    raw = (
+        os.getenv("MEDARIO_RUNTIME_PROFILE")
+        or os.getenv("RUNTIME_PROFILE", "cpu_dev")
+    ).strip().lower()
     return _PROFILE_ALIASES.get(raw, raw)
 
 
@@ -145,7 +150,32 @@ def rephrase_budget(cfg: RuntimeConfig) -> float:
     return max(0.05, min(rephrase_s, budget_s, cfg.timeout_s))
 
 
-# Human-readable mode badge per profile (Phase 4 transparency).
+# Phase 4: mode badge – just the profile tag, no suffix when rephrase is off.
+def runtime_mode(cfg: RuntimeConfig) -> str:
+    """Return a transparency badge describing the runtime mode.
+
+    The deterministic retrieval/templates path is authoritative for codes and
+    search steps; the LLM is an optional bounded rephrase assist.
+    """
+    base = _PROFILE_MODE.get(cfg.profile, f"deterministic({cfg.profile})")
+    if getattr(cfg, "rephrase_enabled", False):
+        return base + "+llm_rephrase"
+    return base
+
+
+# Phase 4: degraded-mode badge – no leading ``+``.
+def degraded_mode(cfg: RuntimeConfig) -> str:
+    """Return a degraded-mode badge describing whether LLM rephrase is active.
+
+    Returns ``"llm_rephrase"`` when ``cfg.rephrase_enabled`` is True, otherwise
+    ``"deterministic_only"``.  Mirrors ``runtime_mode`` for UI consistency.
+    """
+    if getattr(cfg, "rephrase_enabled", False):
+        return "llm_rephrase"
+    return "deterministic_only"
+
+
+# Human-readable profile tags (used by runtime_mode when suffix is omitted).
 _PROFILE_MODE = {
     "cpu_dev": "deterministic(cpu_dev)",
     "rtx_test": "deterministic(rtx_test)",
@@ -154,27 +184,3 @@ _PROFILE_MODE = {
     "cpu_llamacpp": "deterministic(cpu_dev)",
     "gpu_vllm": "deterministic(prod_gpu)",
 }
-
-
-def runtime_mode(cfg: RuntimeConfig) -> str:
-    """Return a transparency badge describing the runtime mode.
-
-    The deterministic retrieval/templates path is authoritative for codes and
-    search steps; the LLM is an optional bounded rephrase assist.  The badge
-    makes that explicit for the UI/CLI.
-    """
-    base = _PROFILE_MODE.get(cfg.profile, f"deterministic({cfg.profile})")
-    if getattr(cfg, "rephrase_enabled", False):
-        return base + "+llm_rephrase"
-    return base + "+deterministic_only"
-
-
-def degraded_mode(cfg: RuntimeConfig) -> str:
-    """Return a degraded-mode badge describing whether LLM rephrase is active.
-
-    Returns ``"+llm_rephrase"`` when ``cfg.rephrase_enabled`` is True, otherwise
-    ``"+deterministic_only"``.  Mirrors ``runtime_mode`` for UI consistency.
-    """
-    if getattr(cfg, "rephrase_enabled", False):
-        return "+llm_rephrase"
-    return "+deterministic_only"
