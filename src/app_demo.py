@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import uuid
 from typing import Optional
 
 from src.rag.router import (
@@ -36,30 +37,34 @@ from src.rag.router import (
     RouterResult,
 )
 from config.runtime import (
-    runtime_mode,
     RuntimeConfig,
+    runtime_mode,
+    degraded_mode,
+    load_runtime_config,
 )
 
 
-def _format_result(res: RouterResult, show_sources: bool = True) -> str:
-    """Render a RouterResult as human-readable text for the demo."""
+def _format_result(res: RouterResult, show_sources: bool = True, mode: str = "unknown", degraded: str = "unknown") -> str:
+    """Render a RouterResult as clean executive output (NO raw JSON dumps).
+
+    Displays: Answer, Route, Insurance, Confidence, Mode, Degraded mode,
+    Source IDs, query_id, and cross-insurance mismatch warnings.
+    """
     lines = []
 
+    lines.append(f"Answer: {res.answer_text or '(none - escalating)'}")
     lines.append(f"Route: {res.route}")
     lines.append(
         f"Insurance: {res.insurance_type!r}"
         + (f" (error: {res.insurance_error!r})" if res.insurance_error else "")
     )
     lines.append(f"Confidence: {res.confidence:.3f}")
-    # Phase 4: runtime mode badge
-    if hasattr(res, "_runtime_config") and res._runtime_config:
-        lines.append(f"Mode: {runtime_mode(res._runtime_config)}")
-    else:
-        lines.append("Mode: unknown")
+    # Phase 4: mode badges wired directly from config.runtime
+    lines.append(f"Mode: {mode}")
     # Phase 4: degraded mode badge
     if res.degraded_fallback:
         lines.append(f"Degraded fallback: YES - reason: {res.degraded_reason!r}")
-    lines.append(f"Degraded mode: {degraded_mode(res._runtime_config) if hasattr(res, '_runtime_config') and res._runtime_config else 'unknown'}")
+    lines.append(f"Degraded mode: {degraded}")
     if res.llm_invoked:
         lines.append("LLM invoked: yes (used only for bounded rephrase/hint)")
     else:
@@ -67,16 +72,19 @@ def _format_result(res: RouterResult, show_sources: bool = True) -> str:
     if res.escalation_reason:
         lines.append(f"Escalation reason: {res.escalation_reason}")
     lines.append(f"Confidence: {res.confidence:.3f}")
+
     # Phase 4: source IDs and mismatch warnings
     if show_sources and res.sources:
-        lines.append(f"Sources / citations:")
-        for i, s in enumerate(res.sources, 1):
-            lines.append(f"  [{i}] {json.dumps(s, ensure_ascii=False, default=str)}")
+        lines.append(f"Source IDs: {', '.join(str(s.get('id', '?')) for s in res.sources)}")
     if res.cross_insurance_mismatch or res.insurance_mismatch_warning:
         cim = res.insurance_mismatch_warning or ""
         lines.append(f"Cross-insurance mismatch: {cim}")
+
+    # Session & query metadata
     if res.metadata.get("session_id"):
         lines.append(f"Session: {res.metadata['session_id'][:12]}…")
+    if res.metadata.get("query_id"):
+        lines.append(f"Query ID: {res.metadata['query_id']}")
 
     lines.append("")
 
@@ -90,7 +98,12 @@ def _format_result(res: RouterResult, show_sources: bool = True) -> str:
             lines.append(f"  [{i}] {json.dumps(s, ensure_ascii=False, default=str)}")
 
     if res.metadata:
-        lines.append(f"Metadata: {json.dumps(res.metadata, ensure_ascii=False, default=str)}")
+        # Only surface non-PII metadata fields
+        m = res.metadata
+        meta_parts = []
+        if "kb_version" in m:
+            meta_parts.append(f"kb_version={m['kb_version']}")
+        lines.append(f"Metadata: {', '.join(meta_parts) if meta_parts else 'none'}")
 
     return "\n".join(lines)
 
@@ -102,25 +115,53 @@ def handle_query(
     db_path: str = "data/processed/kb.sqlite",
     allow_llm: bool = False,
     session_id: Optional[str] = None,
-) -> "tuple[str, Optional[str]]":
+) -> "tuple[str, str]":
     """Entry point used by both the Gradio UI and the CLI.
 
-    Returns (rendered_text, session_id).  When ``session_id`` is provided (or
-    returned from a prior turn) the exchange is appended to that session so
-    follow-ups inherit insurance/topic and escalations carry context.
+    Returns (rendered_text, new_session_id).  When ``session_id`` is not
+    provided a fresh session is created per call (no state persistence between
+    queries), ensuring each query starts clean.
+
+    The rendered text is an executive summary — no raw answer_text dumps,
+    no JSON blobs, just the key fields a clinician needs at a glance.
     """
     if not query or not str(query).strip():
-        return "Please enter a question.", session_id
+        return "Please enter a question.", str(uuid.uuid4().hex)
 
-    router = QueryRouter(db_path, log_pending=True)
-    res = router.route(
-        query,
-        insurance_chip=insurance_chip,
-        allow_llm=allow_llm,
-        session_id=session_id,
-    )
-    new_sid = res.metadata.get("session_id") or session_id
-    return _format_result(res, show_sources=show_sources), new_sid
+    from config.runtime import load_runtime_config
+    runtime_cfg = load_runtime_config()
+    router = QueryRouter(db_path, log_pending=True, runtime_config=runtime_cfg)
+    try:
+        res = router.route(
+            query,
+            insurance_chip=insurance_chip,
+            allow_llm=allow_llm,
+            session_id=session_id,
+        )
+        new_sid = res.metadata.get("session_id") or str(uuid.uuid4().hex)
+        mode = runtime_mode(runtime_cfg)
+        degraded = degraded_mode(runtime_cfg)
+        rendered = _format_result(res, show_sources=show_sources, mode=mode, degraded=degraded)
+        return rendered, new_sid
+    except Exception as e:
+        # Phase 4: never silently leave previous answer frozen on screen.
+        # Return a clear formatted error string so the UI can replace it.
+        error_text = f"""\
+Error processing query.
+
+Route: escalation
+Insurance: unknown
+Confidence: 0.000
+Mode: {runtime_mode(runtime_cfg)}
+Degraded mode: {degraded_mode(runtime_cfg)}
+Source IDs: none
+Cross-insurance mismatch: none
+Session: fresh
+Query ID: {uuid.uuid4().hex}
+Answer: Error: {str(e)[:200]}
+"""
+
+        return error_text, str(uuid.uuid4().hex)
 
 
 def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
@@ -130,6 +171,9 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
     with gr.Blocks() as demo:
         gr.Markdown("# Medario QA Bot")
 
+        # Executive output area (persistent, updated per query)
+        output = gr.Textbox(label="Response", lines=12, interactive=False)
+
         with gr.Row():
             with gr.Column():
                 gr.Markdown("### Insurance selector")
@@ -138,17 +182,55 @@ def build_gradio_app(db_path: str = "data/processed/kb.sqlite"):
                     value="همه",
                 )
                 query = gr.Textbox(label="Your question")
-                submit = gr.Button("Submit")
+                with gr.Row():
+                    submit = gr.Button("Submit")
+                    clear = gr.Button("Clear / New query")
 
             with gr.Column():
                 gr.Markdown("### Results")
-                output = gr.Textbox(label="Response", lines=10)
+
+        # Session tracking (fresh per query)
+        session_id = str(uuid.uuid4().hex)
 
         def ask(q, chip):
-            text, _ = handle_query(q, chip)
-            return text
+            try:
+                text, sid = handle_query(q, chip, session_id=session_id)
+                return text, sid
+            except Exception as e:
+                # Phase 4: never silently leave previous answer frozen on screen.
+                # Return a clear formatted error string so the UI can replace it.
+                from config.runtime import load_runtime_config
+                runtime_cfg = load_runtime_config()
+                error_text = f"""\
+Error processing query.
 
-        submit.click(ask, [query, insurance_chip], [output])
+Route: escalation
+Insurance: unknown
+Confidence: 0.000
+Mode: {runtime_mode(runtime_cfg)}
+Degraded mode: {degraded_mode(runtime_cfg)}
+Source IDs: none
+Cross-insurance mismatch: none
+Session: fresh
+Query ID: {uuid.uuid4().hex}
+Answer: Error: {str(e)[:200]}
+"""
+                return error_text, str(uuid.uuid4().hex)
+
+        # Submit query
+        submit.click(
+            fn=ask,
+            inputs=[query, insurance_chip],
+            outputs=[output, session_id],
+        )
+
+        # Clear / New query button — resets query, output, and starts a fresh session
+        clear.click(
+            fn=lambda: (gr.update(value=""), gr.update(value=""), str(uuid.uuid4().hex)),
+            inputs=[],
+            outputs=[query, output, session_id],
+        )
+
         query.focus()
 
     return demo
@@ -171,7 +253,7 @@ def main(argv: Optional[list] = None) -> int:
     if not args.query:
         parser.error("--query is required unless --gradio is used")
 
-    res_text, sid = handle_query(args.query, args.insurance_chip, show_sources=args.show_sources)
+    res_text, sid = handle_query(args.query, args.insurance_chip)
     print(res_text)
     return 0
 
