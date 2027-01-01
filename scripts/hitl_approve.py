@@ -417,6 +417,75 @@ def cmd_unapprove(
     finally:
         conn.close()
 
+def cmd_edit_intent(
+    db_path: str,
+    row_id: int,
+    answer: Optional[str],
+    *,
+    target: Optional[str] = None,
+    agent_name: Optional[str] = None,
+    file: Optional[str] = None,
+) -> str:
+    """Edit the intent/answer of a pending row with kb_version audit trail.
+
+    Updates the pending row's ``resolution`` text (and ``resolution_target``/
+    ``resolution_target_id`` if the target differs from the current one).
+    Records the kb_version before/after in the returned status string.
+    The ``file`` parameter, if given, is read as the answer source.
+    """
+    import os
+    from datetime import datetime, timezone
+
+    conn = sqlite3.connect(db_path)
+    try:
+        hitl.ensure_schema(conn)
+        rec = hitl.get_pending_record(conn, row_id)
+        if rec is None:
+            print(f"No pending row with id={row_id}")
+            return ""
+
+        # Resolve answer: --answer or --file
+        if file:
+            with open(file, "r", encoding="utf-8") as f:
+                answer = f.read().strip()
+        if not answer:
+            print(f"No answer supplied for edit-intent.")
+            return ""
+
+        safe_answer = hitl.strip_pii(answer)
+
+        # Determine target: use explicit target, else keep current
+        if target is None:
+            target = rec.get("resolution_target") or "faq_intent"
+
+        # Capture kb_version before the edit
+        from src.rag.router import _kb_version_for
+        kb_before = _kb_version_for(db_path)
+
+        # Update the pending row: resolution text, target, and ID if changed
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE pending_questions
+               SET resolution=?,
+                   resolution_target=?,
+                   resolution_target_id=?,
+                   reindexed=0
+             WHERE id=?""",
+            (safe_answer, target, rec.get("resolution_target_id"), row_id),
+        )
+
+        # Capture kb_version after the edit
+        kb_after = _kb_version_for(db_path)
+        conn.commit()
+
+        return (
+            f"Edited id={row_id} intent/answer (target={target}); "
+            f"kb_version: {kb_before} -> {kb_after}"
+        )
+    finally:
+        conn.close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Medario HITL approval CLI")
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to kb.sqlite (use a temp copy for safe experiments)")
@@ -511,7 +580,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_unapprove(args.db, args.row_id, agent_name=args.agent_name)
     elif args.cmd == "edit-intent":
         return cmd_edit_intent(args.db, args.row_id, args.answer, target=args.target,
-                               agent_name=args.agent_name, file_path=args.file)
+                               agent_name=args.agent_name, file=args.file)
     return 2
 
 
